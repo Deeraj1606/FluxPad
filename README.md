@@ -11,16 +11,18 @@ Anyone is free to **use, study, edit, fork, and redistribute** FluxPad under the
 
 ---
 
-## Download (Final Release `v1.0.0`)
+## Download (Final Release `v1.1.0`)
 
 | Package | Direct Download | Best For |
 | --- | --- | --- |
-| **Installer (Recommended)** | [**Download `FluxPad-Setup-1.0.0.exe`**](https://github.com/Deeraj1606/FluxPad/releases/download/v1.0.0/FluxPad-Setup-1.0.0.exe) | Per-user install (no admin rights), shortcuts, Windows startup, and **Settings → Apps** uninstall |
-| **Portable Executable** | [**Download `FluxPad.exe`**](https://github.com/Deeraj1606/FluxPad/releases/download/v1.0.0/FluxPad.exe) | Run directly without installing (statically linked CRT — no extra runtimes needed) |
-| **Standalone Uninstaller** | [**Download `FluxPad-Uninstall-1.0.0.exe`**](https://github.com/Deeraj1606/FluxPad/releases/download/v1.0.0/FluxPad-Uninstall-1.0.0.exe) | Cleanly remove FluxPad, shortcuts, startup, and optionally saved settings |
-| **Checksums** | [**Download `SHA256SUMS.txt`**](https://github.com/Deeraj1606/FluxPad/releases/download/v1.0.0/SHA256SUMS.txt) | Verify download integrity |
+| **Installer (Recommended)** | [**Download `FluxPad-Setup-1.1.0.exe`**](https://github.com/Deeraj1606/FluxPad/releases/download/v1.1.0/FluxPad-Setup-1.1.0.exe) | Per-user install (no admin rights), shortcuts, Windows startup, and **Settings → Apps** uninstall |
+| **Portable Executable** | [**Download `FluxPad.exe`**](https://github.com/Deeraj1606/FluxPad/releases/download/v1.1.0/FluxPad.exe) | Run directly without installing (statically linked CRT — no extra runtimes needed) |
+| **Standalone Uninstaller** | [**Download `FluxPad-Uninstall-1.1.0.exe`**](https://github.com/Deeraj1606/FluxPad/releases/download/v1.1.0/FluxPad-Uninstall-1.1.0.exe) | Cleanly remove FluxPad, shortcuts, startup, and optionally saved settings |
+| **Checksums** | [**Download `SHA256SUMS.txt`**](https://github.com/Deeraj1606/FluxPad/releases/download/v1.1.0/SHA256SUMS.txt) | Verify download integrity |
 
-> Browse all release notes and files on the [**FluxPad Releases page**](https://github.com/Deeraj1606/FluxPad/releases/tag/v1.0.0).
+> Browse all release notes and files on the [**FluxPad Releases page**](https://github.com/Deeraj1606/FluxPad/releases/tag/v1.1.0).
+
+> **New in `v1.1.0` — Universal Touchpad Support:** Rebuilt HID parser for **all Windows Precision Touchpads and external trackpads** (Dell, HP, Lenovo, ASUS, Acer, Surface, Razer, ELAN, Synaptics, Goodix, Alps, Apple Magic Trackpad, etc.) — supports Serial, Parallel, and Hybrid reporting modes, signed/high-res/range-encoded X/Y axes, hot-plug detection (`WM_INPUT_DEVICE_CHANGE`), automatic per-device calibration, physical size readout, and one-click device diagnostics (`--probe-devices` or **Settings → Copy diagnostics**).
 
 ---
 
@@ -33,8 +35,8 @@ Anyone is free to **use, study, edit, fork, and redistribute** FluxPad under the
 - **Runtimes:** None (built with static CRT — works out of the box on fresh Windows 10 & 11 installs)
 
 ### Option 1: Standard Installation (Recommended)
-1. Download [**`FluxPad-Setup-1.0.0.exe`**](https://github.com/Deeraj1606/FluxPad/releases/download/v1.0.0/FluxPad-Setup-1.0.0.exe).
-2. Double-click `FluxPad-Setup-1.0.0.exe` to open **FluxPad Setup**.
+1. Download [**`FluxPad-Setup-1.1.0.exe`**](https://github.com/Deeraj1606/FluxPad/releases/download/v1.1.0/FluxPad-Setup-1.1.0.exe).
+2. Double-click `FluxPad-Setup-1.1.0.exe` to open **FluxPad Setup**.
    - *If Windows SmartScreen shows **"Windows protected your PC"** (normal for free, unsigned open-source releases):* click **More info** → **Run anyway**.
 3. Choose your preferred options (all enabled by default):
    - **Create Start Menu shortcut**
@@ -45,39 +47,39 @@ Anyone is free to **use, study, edit, fork, and redistribute** FluxPad under the
 5. FluxPad installs to `%LOCALAPPDATA%\Programs\FluxPad\` alongside its companion uninstaller and registers in **Windows Settings → Apps**.
 
 ### Option 2: Portable Run (No Install)
-1. Download [**`FluxPad.exe`**](https://github.com/Deeraj1606/FluxPad/releases/download/v1.0.0/FluxPad.exe).
+1. Download [**`FluxPad.exe`**](https://github.com/Deeraj1606/FluxPad/releases/download/v1.1.0/FluxPad.exe).
 2. Place it in any folder you like and double-click to launch.
 3. Optional: enable **Start FluxPad with Windows** inside **Settings** in the app.
 
 ### Option 3: Silent / Automated Install
 ```powershell
-.\FluxPad-Setup-1.0.0.exe /S
+.\FluxPad-Setup-1.1.0.exe /S
 ```
 
 ### Verify Your Download (SHA-256)
 ```powershell
-Get-FileHash .\FluxPad-Setup-1.0.0.exe -Algorithm SHA256
+Get-FileHash .\FluxPad-Setup-1.1.0.exe -Algorithm SHA256
 Get-FileHash .\FluxPad.exe -Algorithm SHA256
-Get-FileHash .\FluxPad-Uninstall-1.0.0.exe -Algorithm SHA256
+Get-FileHash .\FluxPad-Uninstall-1.1.0.exe -Algorithm SHA256
 ```
 Expected hashes from [`dist/SHA256SUMS.txt`](dist/SHA256SUMS.txt):
 ```text
 020cd24f59f8943e51541e66a92d11ac9cde65c1bead41755c1945fbc336990e  FluxPad.exe
-7b950a99dba3b66be6ab1ede8c082c5a2cf984d952580457010f10020ca51621  FluxPad-Setup-1.0.0.exe
-b919a3d7b5ad917ec32a3c518f594ac40b032a1013dc3e6f796daa6fa423b571  FluxPad-Uninstall-1.0.0.exe
+7b950a99dba3b66be6ab1ede8c082c5a2cf984d952580457010f10020ca51621  FluxPad-Setup-1.1.0.exe
+b919a3d7b5ad917ec32a3c518f594ac40b032a1013dc3e6f796daa6fa423b571  FluxPad-Uninstall-1.1.0.exe
 ```
 
 ### Updating
-Download and run the latest `FluxPad-Setup-1.0.0.exe` — it safely stops any running instance, replaces the binary in place, and keeps all your settings and custom gestures intact.
+Download and run the latest `FluxPad-Setup-1.1.0.exe` — it safely stops any running instance, replaces the binary in place, and keeps all your settings and custom gestures intact.
 
 ### Uninstalling
 - **Via Windows Settings:** **Settings → Apps → Installed apps → FluxPad → Uninstall**.
-- **Via Standalone Uninstaller:** download and run [**`FluxPad-Uninstall-1.0.0.exe`**](https://github.com/Deeraj1606/FluxPad/releases/download/v1.0.0/FluxPad-Uninstall-1.0.0.exe). Check **Also remove saved settings and custom gestures** if you want a full wipe.
+- **Via Standalone Uninstaller:** download and run [**`FluxPad-Uninstall-1.1.0.exe`**](https://github.com/Deeraj1606/FluxPad/releases/download/v1.1.0/FluxPad-Uninstall-1.1.0.exe). Check **Also remove saved settings and custom gestures** if you want a full wipe.
 - **Silent Uninstall:**
   ```powershell
-  .\FluxPad-Uninstall-1.0.0.exe /S
+  .\FluxPad-Uninstall-1.1.0.exe /S
   # Add --remove-settings to also remove saved settings and gestures:
-  .\FluxPad-Uninstall-1.0.0.exe /S --remove-settings
+  .\FluxPad-Uninstall-1.1.0.exe /S --remove-settings
   ```
 
 ### Troubleshooting
@@ -132,9 +134,9 @@ cargo build --release --locked
 New-Item -ItemType Directory -Force dist | Out-Null
 Copy-Item target\release\fluxpad.exe dist\FluxPad.exe -Force
 cargo build --release --manifest-path uninstaller\Cargo.toml
-Copy-Item uninstaller\target\release\fluxpad-uninstall.exe dist\FluxPad-Uninstall-1.0.0.exe -Force
+Copy-Item uninstaller\target\release\fluxpad-uninstall.exe dist\FluxPad-Uninstall-1.1.0.exe -Force
 cargo build --release --manifest-path installer\Cargo.toml
-Copy-Item installer\target\release\fluxpad-setup.exe dist\FluxPad-Setup-1.0.0.exe -Force
+Copy-Item installer\target\release\fluxpad-setup.exe dist\FluxPad-Setup-1.1.0.exe -Force
 ```
 
 ---

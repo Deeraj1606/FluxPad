@@ -143,6 +143,8 @@ pub struct Config {
     pub x_max: i32,
     pub y_min: i32,
     pub y_max: i32,
+    #[serde(default = "default_true")]
+    pub auto_bounds: bool,
     pub shortcuts: Vec<Action>,
     pub gestures: Vec<Template>,
     pub enabled: bool,
@@ -187,6 +189,7 @@ impl Default for Config {
             x_max: 3512,
             y_min: 0,
             y_max: 2442,
+            auto_bounds: true,
             shortcuts,
             gestures: vec![],
             enabled: true,
@@ -255,13 +258,29 @@ impl Config {
     }
 
     pub fn normalize(&self, x: i32, y: i32) -> Point {
+        self.normalize_with_bounds(x, y, self.x_min, self.x_max, self.y_min, self.y_max)
+    }
+
+    pub fn normalize_with_bounds(
+        &self,
+        x: i32,
+        y: i32,
+        x_min: i32,
+        x_max: i32,
+        y_min: i32,
+        y_max: i32,
+    ) -> Point {
+        let dx = (x_max as f64 - x_min as f64).max(1.0);
+        let dy = (y_max as f64 - y_min as f64).max(1.0);
         Point {
-            x: ((x as f64 - self.x_min as f64) / (self.x_max as f64 - self.x_min as f64))
-                .clamp(0.0, 1.0) as f32,
-            y: ((y as f64 - self.y_min as f64) / (self.y_max as f64 - self.y_min as f64))
-                .clamp(0.0, 1.0) as f32,
+            x: ((x as f64 - x_min as f64) / dx).clamp(0.0, 1.0) as f32,
+            y: ((y as f64 - y_min as f64) / dy).clamp(0.0, 1.0) as f32,
         }
     }
+}
+
+fn default_true() -> bool {
+    true
 }
 
 pub fn settings_dir() -> PathBuf {

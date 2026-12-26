@@ -6,11 +6,11 @@
 use crate::{
     actions::{self, ActionOutcome},
     core::*,
-    input::{self, Contact, DeviceBounds, RawEvent},
+    input::{self, Contact, DeviceBounds, DeviceSummary, RawEvent},
     overlay::{self, OverlayContent},
 };
 use std::{
-    collections::VecDeque,
+    collections::{HashMap, VecDeque},
     sync::{mpsc, Arc, Mutex},
     thread,
     time::{Duration, Instant},
@@ -35,6 +35,8 @@ pub struct UiSnapshot {
     pub live_trail: Vec<Point>,
     pub last_raw: Option<(i32, i32)>,
     pub device_bounds: Option<DeviceBounds>,
+    pub active_device_label: Option<String>,
+    pub devices: Vec<DeviceSummary>,
     pub packets: u64,
     pub volume: Option<f32>,
     pub muted: Option<bool>,
@@ -62,6 +64,8 @@ impl Default for UiSnapshot {
             live_trail: Vec::new(),
             last_raw: None,
             device_bounds: None,
+            active_device_label: None,
+            devices: Vec::new(),
             packets: 0,
             volume: None,
             muted: None,
@@ -266,6 +270,8 @@ impl EngineHandle {
                     overlay_showing_gesture: false,
                     last_level: None,
                     muted: None,
+                    device_bounds_map: HashMap::new(),
+                    active_device_id: None,
                 };
 
                 {
@@ -383,6 +389,8 @@ struct Engine {
     overlay_showing_gesture: bool,
     last_level: Option<(bool, f32)>,
     muted: Option<bool>,
+    device_bounds_map: HashMap<u64, DeviceBounds>,
+    active_device_id: Option<u64>,
 }
 
 impl Engine {
@@ -628,8 +636,39 @@ impl Engine {
                 overlay::hide();
                 self.wake_if_visible();
             }
-            RawEvent::DeviceBounds(bounds) => {
-                self.snap.lock().unwrap().device_bounds = Some(bounds);
+            RawEvent::DevicesChanged(list) => {
+                let first_supported = list.iter().find(|d| d.supported);
+                let first_bounds = first_supported.and_then(|d| d.bounds);
+                let first_label = first_supported.map(|d| d.label.clone());
+                for d in &list {
+                    if d.supported {
+                        if let Some(b) = d.bounds {
+                            self.device_bounds_map.entry(d.id).or_insert(b);
+                        }
+                    }
+                }
+                let mut s = self.snap.lock().unwrap();
+                s.devices = list;
+                if s.device_bounds.is_none() {
+                    s.device_bounds = first_bounds;
+                }
+                if s.active_device_label.is_none() {
+                    s.active_device_label = first_label;
+                }
+                s.raw_ok = input::raw_active();
+                s.hook_ok = input::hook_active();
+                drop(s);
+                self.wake_if_visible();
+            }
+            RawEvent::DeviceBounds { device_id, bounds } => {
+                if bounds.valid() {
+                    self.device_bounds_map.insert(device_id, bounds);
+                }
+                let mut s = self.snap.lock().unwrap();
+                if s.device_bounds.is_none() || self.active_device_id == Some(device_id) {
+                    s.device_bounds = Some(bounds);
+                }
+                drop(s);
                 self.wake_if_visible();
             }
             RawEvent::Modifier { alt, shift, esc } => {
@@ -665,7 +704,52 @@ impl Engine {
         // Cross-check real modifier state from hardware snapshot so we can never get stuck.
         self.alt = c.alt;
         self.shift = c.shift;
-        let p = self.cfg.normalize(c.x, c.y);
+
+        // Per-device dynamic auto-calibration: works on ANY built-in or external trackpad!
+        let bounds = {
+            let entry = self.device_bounds_map.entry(c.device_id).or_insert_with(|| {
+                c.bounds.filter(|b| b.valid()).unwrap_or(DeviceBounds {
+                    x_min: c.x,
+                    x_max: c.x.saturating_add(1),
+                    y_min: c.y,
+                    y_max: c.y.saturating_add(1),
+                })
+            });
+            // If driver omitted bounds or sends coordinates outside declared range, expand smoothly.
+            if c.x < entry.x_min {
+                entry.x_min = c.x;
+            }
+            if c.x > entry.x_max {
+                entry.x_max = c.x;
+            }
+            if c.y < entry.y_min {
+                entry.y_min = c.y;
+            }
+            if c.y > entry.y_max {
+                entry.y_max = c.y;
+            }
+            if !entry.valid() {
+                if let Some(b) = c.bounds.filter(|b| b.valid()) {
+                    *entry = b;
+                }
+            }
+            *entry
+        };
+
+        let p = if self.cfg.auto_bounds && bounds.valid() {
+            self.cfg
+                .normalize_with_bounds(c.x, c.y, bounds.x_min, bounds.x_max, bounds.y_min, bounds.y_max)
+        } else {
+            self.cfg.normalize(c.x, c.y)
+        };
+
+        // Track active device cleanly when switching between built-in and external trackpad.
+        let device_switched = self.active_device_id != Some(c.device_id);
+        if device_switched && c.down && (self.track.is_some() || self.custom_down) {
+            self.cancel();
+            overlay::hide();
+        }
+        self.active_device_id = Some(c.device_id);
 
         if c.down {
             if self
@@ -689,6 +773,12 @@ impl Engine {
             s.packets = s.packets.wrapping_add(1);
             s.alt_held = c.alt;
             s.shift_held = c.shift;
+            if device_switched || s.device_bounds != Some(bounds) {
+                s.device_bounds = Some(bounds);
+                if let Some(d) = s.devices.iter().find(|d| d.id == c.device_id) {
+                    s.active_device_label = Some(d.label.clone());
+                }
+            }
             if self.ui_visible {
                 s.live_point = if c.down { Some(p) } else { None };
                 s.last_raw = Some((c.x, c.y));

@@ -1602,33 +1602,64 @@ impl FluxPadApp {
                 ui.horizontal(|ui| {
                     ui.label(semibold_text("Hardware bounds", 14.0, pal.label_primary));
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if let Some(b) = snap.device_bounds {
-                            if secondary_button(ui, "Use device range", pal).clicked() {
-                                self.config.x_min = b.x_min;
-                                self.config.x_max = b.x_max;
-                                self.config.y_min = b.y_min;
-                                self.config.y_max = b.y_max;
-                                self.mark_dirty();
-                            }
+                        if toggle_switch(ui, &mut self.config.auto_bounds, pal, self.prefs.animations).changed() {
+                            self.mark_dirty();
                         }
+                        ui.label(egui::RichText::new("Auto").size(12.0).color(pal.label_secondary));
                     });
                 });
-                ui.add_space(8.0);
-                let old = (self.config.x_min, self.config.x_max, self.config.y_min, self.config.y_max);
-                ui.horizontal(|ui| {
-                    ui.label(egui::RichText::new("X:").color(pal.label_secondary));
-                    ui.add(egui::DragValue::new(&mut self.config.x_min).speed(10));
-                    ui.label(egui::RichText::new("to").color(pal.label_tertiary));
-                    ui.add(egui::DragValue::new(&mut self.config.x_max).speed(10));
-                });
-                ui.horizontal(|ui| {
-                    ui.label(egui::RichText::new("Y:").color(pal.label_secondary));
-                    ui.add(egui::DragValue::new(&mut self.config.y_min).speed(10));
-                    ui.label(egui::RichText::new("to").color(pal.label_tertiary));
-                    ui.add(egui::DragValue::new(&mut self.config.y_max).speed(10));
-                });
-                if old != (self.config.x_min, self.config.x_max, self.config.y_min, self.config.y_max) {
-                    self.mark_dirty();
+                ui.add_space(6.0);
+                if let Some(name) = &snap.active_device_label {
+                    ui.label(egui::RichText::new(name).size(11.5).color(pal.label_secondary));
+                }
+                if self.config.auto_bounds {
+                    if let Some(b) = snap.device_bounds {
+                        ui.label(
+                            egui::RichText::new(format!(
+                                "Auto-calibrated: X {}..{}  ·  Y {}..{}",
+                                b.x_min, b.x_max, b.y_min, b.y_max
+                            ))
+                            .size(11.5)
+                            .color(pal.success_text),
+                        );
+                    } else {
+                        ui.label(
+                            egui::RichText::new("Waiting for a Windows Precision Touchpad…")
+                                .size(11.5)
+                                .color(pal.bright_text),
+                        );
+                    }
+                    ui.label(
+                        egui::RichText::new("Switches automatically between built-in and external trackpads.")
+                            .size(11.0)
+                            .color(pal.label_tertiary),
+                    );
+                } else {
+                    let old = (self.config.x_min, self.config.x_max, self.config.y_min, self.config.y_max);
+                    ui.horizontal(|ui| {
+                        ui.label(egui::RichText::new("X:").color(pal.label_secondary));
+                        ui.add(egui::DragValue::new(&mut self.config.x_min).speed(10));
+                        ui.label(egui::RichText::new("to").color(pal.label_tertiary));
+                        ui.add(egui::DragValue::new(&mut self.config.x_max).speed(10));
+                    });
+                    ui.horizontal(|ui| {
+                        ui.label(egui::RichText::new("Y:").color(pal.label_secondary));
+                        ui.add(egui::DragValue::new(&mut self.config.y_min).speed(10));
+                        ui.label(egui::RichText::new("to").color(pal.label_tertiary));
+                        ui.add(egui::DragValue::new(&mut self.config.y_max).speed(10));
+                    });
+                    if old != (self.config.x_min, self.config.x_max, self.config.y_min, self.config.y_max) {
+                        self.mark_dirty();
+                    }
+                    if let Some(b) = snap.device_bounds {
+                        if secondary_button(ui, "Use device range", pal).clicked() {
+                            self.config.x_min = b.x_min;
+                            self.config.x_max = b.x_max;
+                            self.config.y_min = b.y_min;
+                            self.config.y_max = b.y_max;
+                            self.mark_dirty();
+                        }
+                    }
                 }
                 ui.add_space(6.0);
                 if let Some((rx, ry)) = snap.last_raw {
@@ -2171,9 +2202,67 @@ impl FluxPadApp {
                 pill_badge(ui, &format!("Events: {}", snap.packets), pal.label_secondary, pal.card_alt_bg);
             });
             ui.add_space(10.0);
+            ui.label(semibold_text("Connected touchpads and digitizers", 12.5, pal.label_primary));
+            ui.add_space(4.0);
+            let has_supported = snap.devices.iter().any(|d| d.supported);
+            if !has_supported {
+                sub_card_frame(pal).show(ui, |ui| {
+                    ui.label(semibold_text("No Windows Precision Touchpad detected", 12.0, pal.bright_text));
+                    ui.label(
+                        egui::RichText::new(
+                            "Ensure your built-in or external trackpad uses a Precision Touchpad driver (Windows Settings → Bluetooth & devices → Touchpad). Legacy mouse-only Synaptics/ELAN/ALPS drivers do not expose raw multi-touch coordinates.",
+                        )
+                        .size(11.5)
+                        .color(pal.label_secondary),
+                    );
+                });
+                ui.add_space(6.0);
+            }
+            for dev in &snap.devices {
+                sub_card_frame(pal).show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label(semibold_text(&dev.label, 12.5, pal.label_primary));
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            pill_badge(
+                                ui,
+                                if dev.supported { &dev.mode } else { "Skipped" },
+                                if dev.supported { pal.success_text } else { pal.label_tertiary },
+                                pal.card_bg,
+                            );
+                        });
+                    });
+                    let mut details = Vec::new();
+                    if let Some(b) = dev.bounds {
+                        details.push(format!("X {}..{} · Y {}..{}", b.x_min, b.x_max, b.y_min, b.y_max));
+                    }
+                    if let Some((w, h)) = dev.physical_mm {
+                        details.push(format!("{w:.0}×{h:.0} mm"));
+                    }
+                    if !dev.report_ids.is_empty() {
+                        details.push(format!("Reports {:?}", dev.report_ids));
+                    }
+                    if !dev.supported {
+                        details.push(dev.note.clone());
+                    }
+                    if !details.is_empty() {
+                        ui.label(
+                            egui::RichText::new(details.join("  ·  "))
+                                .size(11.0)
+                                .color(pal.label_secondary),
+                        );
+                    }
+                });
+                ui.add_space(4.0);
+            }
+            ui.add_space(8.0);
             ui.horizontal_wrapped(|ui| {
-                if secondary_button(ui, "Restart input listener", pal).clicked() {
+                if secondary_button(ui, "Rescan devices", pal).clicked() {
                     let _ = self.engine.cmd_tx.send(EngineCmd::RestartInput);
+                }
+                if secondary_button(ui, "Copy diagnostics", pal).clicked() {
+                    let report = input::format_diagnostics(&snap.devices, snap.raw_ok, snap.hook_ok);
+                    input::copy_to_clipboard(&report);
+                    self.local_message = Some(("Copied device diagnostics to clipboard.".into(), true, Instant::now()));
                 }
                 if primary_button(ui, "Save settings", pal).clicked() {
                     self.save_now();

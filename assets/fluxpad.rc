@@ -2,8 +2,8 @@
 1 24 "fluxpad.manifest"
 
 1 VERSIONINFO
-FILEVERSION 1,0,0,0
-PRODUCTVERSION 1,0,0,0
+FILEVERSION 1,1,0,0
+PRODUCTVERSION 1,1,0,0
 FILEFLAGSMASK 0x3fL
 FILEFLAGS 0x0L
 FILEOS 0x40004L
@@ -16,12 +16,12 @@ BEGIN
         BEGIN
             VALUE "CompanyName", "FluxPad\0"
             VALUE "FileDescription", "FluxPad Trackpad Gesture Control\0"
-            VALUE "FileVersion", "1.0.0.0\0"
+            VALUE "FileVersion", "1.1.0.0\0"
             VALUE "InternalName", "fluxpad\0"
             VALUE "LegalCopyright", "Copyright (c) 2026 FluxPad\0"
             VALUE "OriginalFilename", "fluxpad.exe\0"
             VALUE "ProductName", "FluxPad\0"
-            VALUE "ProductVersion", "1.0.0\0"
+            VALUE "ProductVersion", "1.1.0\0"
         END
     END
     BLOCK "VarFileInfo"

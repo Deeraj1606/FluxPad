@@ -1,7 +1,8 @@
 use std::{
     cell::RefCell,
-    collections::HashMap,
+    collections::{hash_map::DefaultHasher, HashMap},
     ffi::c_void,
+    hash::{Hash, Hasher},
     mem::{size_of, zeroed},
     ptr::{null, null_mut},
     sync::{
@@ -14,6 +15,7 @@ use std::{
 
 type Handle = isize;
 
+// ---------- Exact x64 Win32 & HID Structs (verified against Windows SDK 10.0.26100.0) ----------
 #[repr(C)]
 struct Header {
     kind: u32,
@@ -27,6 +29,119 @@ struct Registration {
     usage: u16,
     flags: u32,
     target: Handle,
+}
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct RawInputDeviceList {
+    device: Handle,
+    kind: u32,
+}
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct RidDeviceInfo {
+    cb_size: u32,
+    dw_type: u32,
+    data: [u32; 6], // Largest union arm is RID_DEVICE_INFO_KEYBOARD (24 bytes) -> total 32 bytes
+}
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct HidpCaps {
+    usage: u16,
+    usage_page: u16,
+    input_report_byte_length: u16,
+    output_report_byte_length: u16,
+    feature_report_byte_length: u16,
+    reserved: [u16; 17],
+    number_link_collection_nodes: u16,
+    number_input_button_caps: u16,
+    number_input_value_caps: u16,
+    number_input_data_indices: u16,
+    number_output_button_caps: u16,
+    number_output_value_caps: u16,
+    number_output_data_indices: u16,
+    number_feature_button_caps: u16,
+    number_feature_value_caps: u16,
+    number_feature_data_indices: u16,
+}
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct HidpValueCaps {
+    usage_page: u16,
+    report_id: u8,
+    is_alias: u8,
+    bit_field: u16,
+    link_collection: u16,
+    link_usage: u16,
+    link_usage_page: u16,
+    is_range: u8,
+    is_string_range: u8,
+    is_designator_range: u8,
+    is_absolute: u8,
+    has_null: u8,
+    reserved: u8,
+    bit_size: u16,
+    report_count: u16,
+    reserved2: [u16; 5],
+    units_exp: u32,
+    units: u32,
+    logical_min: i32,
+    logical_max: i32,
+    physical_min: i32,
+    physical_max: i32,
+    u0: u16, // Range.UsageMin or NotRange.Usage
+    u1: u16, // Range.UsageMax or NotRange.Reserved1
+    rest: [u16; 6],
+}
+impl HidpValueCaps {
+    fn matches_usage(&self, target: u16) -> bool {
+        if self.is_range != 0 {
+            self.u0 <= target && target <= self.u1
+        } else {
+            self.u0 == target
+        }
+    }
+}
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct HidpButtonCaps {
+    usage_page: u16,
+    report_id: u8,
+    is_alias: u8,
+    bit_field: u16,
+    link_collection: u16,
+    link_usage: u16,
+    link_usage_page: u16,
+    is_range: u8,
+    is_string_range: u8,
+    is_designator_range: u8,
+    is_absolute: u8,
+    report_count: u16,
+    reserved2: u16,
+    reserved: [u32; 9],
+    u0: u16, // Range.UsageMin or NotRange.Usage
+    u1: u16, // Range.UsageMax or NotRange.Reserved1
+    rest: [u16; 6],
+}
+impl HidpButtonCaps {
+    fn matches_usage(&self, target: u16) -> bool {
+        if self.is_range != 0 {
+            self.u0 <= target && target <= self.u1
+        } else {
+            self.u0 == target
+        }
+    }
+}
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct HidpLinkCollectionNode {
+    link_usage: u16,
+    link_usage_page: u16,
+    parent: u16,
+    num_children: u16,
+    next_sibling: u16,
+    first_child: u16,
+    flags: u32,
+    user_context: usize,
 }
 #[repr(C)]
 struct WndClass {
@@ -102,6 +217,11 @@ extern "system" {
     fn TranslateMessage(msg: *const Msg) -> i32;
     fn DispatchMessageW(msg: *const Msg) -> isize;
     fn RegisterRawInputDevices(dev: *const Registration, n: u32, size: u32) -> i32;
+    fn GetRawInputDeviceList(
+        list: *mut RawInputDeviceList,
+        num_devices: *mut u32,
+        size: u32,
+    ) -> u32;
     fn GetRawInputData(
         input: Handle,
         cmd: u32,
@@ -140,17 +260,40 @@ extern "system" {
     fn GetMonitorInfoW(hmonitor: Handle, lpmi: *mut MonitorInfo) -> i32;
     fn GetSystemMetrics(i: i32) -> i32;
     fn PostMessageW(hwnd: Handle, msg: u32, w: usize, l: isize) -> i32;
+    fn OpenClipboard(hwnd: Handle) -> i32;
+    fn EmptyClipboard() -> i32;
+    fn SetClipboardData(fmt: u32, mem: Handle) -> Handle;
+    fn CloseClipboard() -> i32;
 }
 #[link(name = "kernel32")]
 extern "system" {
     fn GetModuleHandleW(name: *const u16) -> Handle;
     fn GetCurrentThread() -> Handle;
     fn SetThreadPriority(thread: Handle, priority: i32) -> i32;
+    fn GlobalAlloc(flags: u32, bytes: usize) -> Handle;
+    fn GlobalLock(mem: Handle) -> *mut u8;
+    fn GlobalUnlock(mem: Handle) -> i32;
 }
 #[link(name = "hid")]
 extern "system" {
-    fn HidP_GetCaps(data: *const c_void, caps: *mut c_void) -> i32;
-    fn HidP_GetValueCaps(kind: i32, caps: *mut c_void, n: *mut u16, data: *const c_void) -> i32;
+    fn HidP_GetCaps(data: *const c_void, caps: *mut HidpCaps) -> i32;
+    fn HidP_GetValueCaps(
+        kind: i32,
+        caps: *mut HidpValueCaps,
+        n: *mut u16,
+        data: *const c_void,
+    ) -> i32;
+    fn HidP_GetButtonCaps(
+        kind: i32,
+        caps: *mut HidpButtonCaps,
+        n: *mut u16,
+        data: *const c_void,
+    ) -> i32;
+    fn HidP_GetLinkCollectionNodes(
+        nodes: *mut HidpLinkCollectionNode,
+        n: *mut u32,
+        data: *const c_void,
+    ) -> i32;
     fn HidP_GetUsageValue(
         kind: i32,
         page: u16,
@@ -173,11 +316,20 @@ extern "system" {
     ) -> i32;
 }
 
+const WM_INPUT_DEVICE_CHANGE: u32 = 0x00FE;
 const WM_INPUT: u32 = 0x00FF;
 const WM_POWERBROADCAST: u32 = 0x0218;
 const WM_DEVICECHANGE: u32 = 0x0219;
 const WM_TRAY: u32 = 0x8001;
 const WM_REREGISTER: u32 = 0x8002;
+const RIDEV_INPUTSINK: u32 = 0x0000_0100;
+const RIDEV_DEVNOTIFY: u32 = 0x0000_2000;
+const RIDI_PREPARSEDDATA: u32 = 0x2000_0005;
+const RIDI_DEVICENAME: u32 = 0x2000_0007;
+const RIDI_DEVICEINFO: u32 = 0x2000_000B;
+const RIM_TYPEHID: u32 = 2;
+const HIDP_INPUT: i32 = 0;
+const HIDP_STATUS_SUCCESS: i32 = 0x0011_0000;
 const WH_KEYBOARD_LL: i32 = 13;
 const WM_KEYDOWN: usize = 0x0100;
 const WM_KEYUP: usize = 0x0101;
@@ -190,10 +342,9 @@ const VK_LSHIFT: u32 = 0xA0;
 const VK_RSHIFT: u32 = 0xA1;
 const VK_LMENU: u32 = 0xA4;
 const VK_RMENU: u32 = 0xA5;
-const OK: i32 = 0x110000;
 const THREAD_PRIORITY_ABOVE_NORMAL: i32 = 1;
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DeviceBounds {
     pub x_min: i32,
     pub x_max: i32,
@@ -201,19 +352,45 @@ pub struct DeviceBounds {
     pub y_max: i32,
 }
 
+impl DeviceBounds {
+    pub fn valid(self) -> bool {
+        self.x_max > self.x_min && self.y_max > self.y_min
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct DeviceSummary {
+    pub id: u64,
+    pub label: String,
+    pub vid: u16,
+    pub pid: u16,
+    pub usage_page: u16,
+    pub usage: u16,
+    pub mode: String,
+    pub slots: usize,
+    pub report_ids: Vec<u8>,
+    pub bounds: Option<DeviceBounds>,
+    pub physical_mm: Option<(f32, f32)>,
+    pub supported: bool,
+    pub note: String,
+    pub path: String,
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct Contact {
+    pub device_id: u64,
     pub x: i32,
     pub y: i32,
     pub id: u32,
     pub count: u32,
     pub down: bool,
+    pub bounds: Option<DeviceBounds>,
     pub time: Instant,
     pub alt: bool,
     pub shift: bool,
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub enum RawEvent {
     Touch(Contact),
     Modifier {
@@ -221,133 +398,746 @@ pub enum RawEvent {
         shift: bool,
         esc: bool,
     },
-    DeviceBounds(DeviceBounds),
+    DeviceBounds {
+        device_id: u64,
+        bounds: DeviceBounds,
+    },
+    DevicesChanged(Vec<DeviceSummary>),
     Reset,
 }
 
+#[derive(Clone, Copy, Debug)]
+struct ContactSlot {
+    report_id: u8,
+    x_link: u16,
+    y_link: u16,
+    x_page: u16,
+    y_page: u16,
+    x_bits: u16,
+    y_bits: u16,
+    x_lmin: i32,
+    y_lmin: i32,
+    id_link: Option<u16>,
+    tip_link: Option<u16>,
+    tip_usage: u16,
+    count_link: Option<u16>,
+}
+
 struct Device {
+    id: u64,
     data: Vec<u64>,
-    link: u16,
-    report: u8,
+    slots: Vec<ContactSlot>,
+    bounds: Option<DeviceBounds>,
+    expected_contacts: u32,
+    seen_in_frame: u32,
 }
 
-unsafe fn word(p: *const u8, offset: usize) -> u16 {
-    std::ptr::read_unaligned(p.add(offset) as *const u16)
+fn hash_str(s: &str) -> u64 {
+    let mut h = DefaultHasher::new();
+    s.hash(&mut h);
+    h.finish()
 }
 
-unsafe fn dword(p: *const u8, offset: usize) -> i32 {
-    std::ptr::read_unaligned(p.add(offset) as *const i32)
+fn vendor_name(vid: u16, path: &str) -> &'static str {
+    let upper = path.to_ascii_uppercase();
+    match vid {
+        0x04F3 => "ELAN",
+        0x06CB => "Synaptics",
+        0x0488 => "Cirque / Alps",
+        0x044E => "ALPS",
+        0x27C6 => "Goodix",
+        0x05AC => "Apple",
+        0x046D => "Logitech",
+        0x045E => "Microsoft",
+        0x1532 => "Razer",
+        0x093A => "PixArt",
+        0x2575 => "Weida",
+        0x2808 => "FocalTech",
+        0x0B05 => "ASUS",
+        0x17EF => "Lenovo",
+        0x413C => "Dell",
+        0x03F0 => "HP",
+        0x1059 | 0x2C2F => "Touchpad",
+        _ if upper.contains("DELL") => "Dell",
+        _ if upper.contains("ELAN") => "ELAN",
+        _ if upper.contains("SYNA") || upper.contains("SYN") => "Synaptics",
+        _ if upper.contains("GXTP") || upper.contains("GOODIX") => "Goodix",
+        _ if upper.contains("ALPS") || upper.contains("ALP0") => "ALPS",
+        _ if upper.contains("ASUE") || upper.contains("ASUP") || upper.contains("ASUS") => "ASUS",
+        _ if upper.contains("MSFT") => "Microsoft",
+        _ if upper.contains("PNP0C50") => "Precision",
+        _ => "HID",
+    }
+}
+
+fn decode_physical_mm(cap: &HidpValueCaps) -> Option<f32> {
+    if cap.physical_max <= cap.physical_min || cap.units == 0 {
+        return None;
+    }
+    let exp_nibble = (cap.units_exp & 0x0F) as i32;
+    let exp = if exp_nibble >= 8 {
+        exp_nibble - 16
+    } else {
+        exp_nibble
+    };
+    let factor = match cap.units {
+        0x11 => 10.0_f32, // SI Linear (cm) -> mm
+        0x13 => 25.4_f32, // English Linear (in) -> mm
+        _ => return None,
+    };
+    let mm = (cap.physical_max - cap.physical_min) as f32 * 10.0_f32.powi(exp) * factor;
+    if mm.is_finite() && mm > 5.0 && mm < 1000.0 {
+        Some(mm)
+    } else {
+        None
+    }
+}
+
+fn decode_coord(raw: u32, bit_size: u16, logical_min: i32) -> i32 {
+    if logical_min < 0 && bit_size > 0 && bit_size < 32 {
+        let shift = 32 - bit_size as u32;
+        ((raw << shift) as i32) >> shift
+    } else {
+        raw.min(i32::MAX as u32) as i32
+    }
+}
+
+unsafe fn query_device_path(h: Handle) -> String {
+    let mut n = 0u32;
+    if GetRawInputDeviceInfoW(h, RIDI_DEVICENAME, null_mut(), &mut n) == u32::MAX || n == 0 {
+        return String::new();
+    }
+    let mut buf = vec![0u16; n as usize + 1];
+    let got = GetRawInputDeviceInfoW(h, RIDI_DEVICENAME, buf.as_mut_ptr() as _, &mut n);
+    if got == u32::MAX {
+        return String::new();
+    }
+    let end = buf.iter().position(|&c| c == 0).unwrap_or(got as usize);
+    String::from_utf16_lossy(&buf[..end.min(buf.len())])
+}
+
+unsafe fn query_device_info(h: Handle) -> Option<RidDeviceInfo> {
+    let mut info = RidDeviceInfo {
+        cb_size: size_of::<RidDeviceInfo>() as u32,
+        dw_type: 0,
+        data: [0; 6],
+    };
+    let mut size = size_of::<RidDeviceInfo>() as u32;
+    if GetRawInputDeviceInfoW(h, RIDI_DEVICEINFO, &mut info as *mut _ as _, &mut size) == u32::MAX {
+        return None;
+    }
+    Some(info)
+}
+
+fn walk_ancestors(nodes: &[HidpLinkCollectionNode], start: u16) -> Vec<u16> {
+    let mut chain = Vec::with_capacity(6);
+    let mut cur = start;
+    for _ in 0..16 {
+        chain.push(cur);
+        if cur == 0 || (cur as usize) >= nodes.len() {
+            break;
+        }
+        let parent = nodes[cur as usize].parent;
+        if parent == cur {
+            break;
+        }
+        cur = parent;
+    }
+    if !chain.contains(&0) {
+        chain.push(0);
+    }
+    chain
+}
+
+fn find_button_link(
+    buttons: &[HidpButtonCaps],
+    nodes: &[HidpLinkCollectionNode],
+    report_id: u8,
+    slot_link: u16,
+    target_usage: u16,
+) -> Option<u16> {
+    // Prefer exact link collection match first, then walk parent chain.
+    for anc in walk_ancestors(nodes, slot_link) {
+        if buttons.iter().any(|b| {
+            b.report_id == report_id
+                && b.usage_page == 13
+                && b.link_collection == anc
+                && b.matches_usage(target_usage)
+        }) {
+            return Some(anc);
+        }
+    }
+    None
+}
+
+fn find_value_link(
+    vals: &[HidpValueCaps],
+    nodes: &[HidpLinkCollectionNode],
+    report_id: u8,
+    slot_link: u16,
+    page: u16,
+    usage: u16,
+) -> Option<u16> {
+    for anc in walk_ancestors(nodes, slot_link) {
+        if vals.iter().any(|v| {
+            v.report_id == report_id
+                && v.usage_page == page
+                && v.link_collection == anc
+                && v.matches_usage(usage)
+        }) {
+            return Some(anc);
+        }
+    }
+    None
 }
 
 impl Device {
-    unsafe fn open(h: Handle) -> Option<(Self, Option<DeviceBounds>)> {
-        let mut n = 0u32;
-        if GetRawInputDeviceInfoW(h, 0x2000_0005, null_mut(), &mut n) == u32::MAX || n == 0 {
-            return None;
+    unsafe fn inspect(h: Handle) -> (Option<Self>, Option<DeviceSummary>) {
+        let Some(dev_info) = query_device_info(h) else {
+            return (None, None);
+        };
+        if dev_info.dw_type != RIM_TYPEHID {
+            return (None, None);
         }
+        let vid = (dev_info.data[0] & 0xFFFF) as u16;
+        let pid = (dev_info.data[1] & 0xFFFF) as u16;
+        let usage_page = (dev_info.data[3] & 0xFFFF) as u16;
+        let usage = ((dev_info.data[3] >> 16) & 0xFFFF) as u16;
+
+        // Only inspect Digitizer top-level collections (Touch Pad 0x0D/0x05 and report Touch Screen 0x0D/0x04 in diagnostics).
+        if usage_page != 13 {
+            return (None, None);
+        }
+
+        let path = query_device_path(h);
+        let id = if path.is_empty() {
+            h as u64
+        } else {
+            hash_str(&path)
+        };
+        let vendor = vendor_name(vid, &path);
+        let kind_label = match usage {
+            5 => "Touchpad",
+            4 => "Touch screen",
+            2 => "Pen digitizer",
+            _ => "Digitizer",
+        };
+        let label = format!("{vendor} {kind_label} ({vid:04X}:{pid:04X})");
+
+        let mut n = 0u32;
+        if GetRawInputDeviceInfoW(h, RIDI_PREPARSEDDATA, null_mut(), &mut n) == u32::MAX || n == 0 {
+            let summary = DeviceSummary {
+                id,
+                label,
+                vid,
+                pid,
+                usage_page,
+                usage,
+                mode: "Unreadable".into(),
+                slots: 0,
+                report_ids: vec![],
+                bounds: None,
+                physical_mm: None,
+                supported: false,
+                note: "Driver did not expose HID preparsed data.".into(),
+                path,
+            };
+            return (None, Some(summary));
+        }
+
         let mut data = vec![0u64; (n as usize + 7) / 8];
-        if GetRawInputDeviceInfoW(h, 0x2000_0005, data.as_mut_ptr() as _, &mut n) == u32::MAX {
-            return None;
+        if GetRawInputDeviceInfoW(h, RIDI_PREPARSEDDATA, data.as_mut_ptr() as _, &mut n) == u32::MAX
+        {
+            return (None, None);
         }
         let d = data.as_ptr() as *const c_void;
-        let mut caps = [0u16; 32];
-        // Usage = 5 (Touch Pad), UsagePage = 13 (Digitizer)
-        if HidP_GetCaps(d, caps.as_mut_ptr() as _) != OK || caps[0] != 5 || caps[1] != 13 {
-            return None;
+        let mut caps = HidpCaps::default();
+        if HidP_GetCaps(d, &mut caps) != HIDP_STATUS_SUCCESS {
+            return (None, None);
         }
-        let mut count = caps[24];
-        if count == 0 {
-            return None;
-        }
-        let mut vals = vec![[0u64; 9]; count as usize];
-        if HidP_GetValueCaps(0, vals.as_mut_ptr() as _, &mut count, d) != OK {
-            return None;
-        }
-        let mut xy = None;
-        let mut y = None;
-        let mut id = None;
-        let mut contacts = false;
-        let mut x_bounds: Option<(i32, i32)> = None;
-        let mut y_bounds: Option<(i32, i32)> = None;
 
-        for v in vals.iter().take(count as usize) {
-            let p = v.as_ptr() as *const u8;
-            if *p.add(12) != 0 {
+        // Only bind Precision Touch Pad (UsagePage 13, Usage 5) for live gesture tracking.
+        // Still surface Usage 4 / others in diagnostics so users immediately see what Windows reports.
+        if caps.usage_page != 13 || caps.usage != 5 {
+            let summary = DeviceSummary {
+                id,
+                label,
+                vid,
+                pid,
+                usage_page: caps.usage_page,
+                usage: caps.usage,
+                mode: "Ignored".into(),
+                slots: 0,
+                report_ids: vec![],
+                bounds: None,
+                physical_mm: None,
+                supported: false,
+                note: "Not a Precision Touchpad (UsagePage 0x0D / Usage 0x05).".into(),
+                path,
+            };
+            return (None, Some(summary));
+        }
+
+        let mut val_len = caps.number_input_value_caps;
+        let mut vals = vec![HidpValueCaps::default(); val_len as usize];
+        if val_len > 0 && HidP_GetValueCaps(HIDP_INPUT, vals.as_mut_ptr(), &mut val_len, d) != HIDP_STATUS_SUCCESS {
+            val_len = 0;
+        }
+        vals.truncate(val_len as usize);
+
+        let mut btn_len = caps.number_input_button_caps;
+        let mut buttons = vec![HidpButtonCaps::default(); btn_len as usize];
+        if btn_len > 0 && HidP_GetButtonCaps(HIDP_INPUT, buttons.as_mut_ptr(), &mut btn_len, d) != HIDP_STATUS_SUCCESS {
+            btn_len = 0;
+        }
+        buttons.truncate(btn_len as usize);
+
+        let mut node_len = caps.number_link_collection_nodes as u32;
+        let mut nodes = vec![HidpLinkCollectionNode::default(); node_len as usize];
+        if node_len > 0 && HidP_GetLinkCollectionNodes(nodes.as_mut_ptr(), &mut node_len, d) != HIDP_STATUS_SUCCESS {
+            node_len = 0;
+        }
+        nodes.truncate(node_len as usize);
+
+        // Universal slot discovery: handles Serial, Parallel, and Hybrid PTP layouts,
+        // range-encoded X/Y (IsRange=1), missing Contact ID, non-zero Report IDs, Report ID 0,
+        // Contact Count at ANY link collection, Tip Switch / In Range fallback, and signed coords.
+        let mut x_candidates: Vec<&HidpValueCaps> = vals
+            .iter()
+            .filter(|v| v.usage_page == 1 && v.matches_usage(0x30))
+            .collect();
+        // Prefer finger collections (LinkUsage 0x22) and caps with valid logical range.
+        x_candidates.sort_by_key(|v| {
+            let is_finger = if v.link_usage_page == 13 && v.link_usage == 0x22 {
+                0
+            } else {
+                1
+            };
+            let has_range = if v.logical_max > v.logical_min { 0 } else { 1 };
+            (is_finger, has_range, v.report_id, v.link_collection)
+        });
+
+        let mut slots = Vec::new();
+        let mut seen_keys = std::collections::HashSet::new();
+        let mut best_bounds: Option<DeviceBounds> = None;
+        let mut phys_x: Option<f32> = None;
+        let mut phys_y: Option<f32> = None;
+
+        for xc in &x_candidates {
+            let key = (xc.report_id, xc.link_collection);
+            if !seen_keys.insert(key) {
                 continue;
             }
-            let page = word(p, 0);
-            let usage = word(p, 56);
-            let link = word(p, 6);
-            let report = *p.add(2);
-            // HIDP_VALUE_CAPS offsets on x64 Windows: LogicalMin = 36, LogicalMax = 40
-            let lmin = dword(p, 36);
-            let lmax = dword(p, 40);
-            match (page, usage) {
-                (1, 0x30) => {
-                    xy = Some((link, report));
-                    if lmax > lmin && lmax <= 65535 {
-                        x_bounds = Some((lmin, lmax));
-                    }
-                }
-                (1, 0x31) => {
-                    y = Some((link, report));
-                    if lmax > lmin && lmax <= 65535 {
-                        y_bounds = Some((lmin, lmax));
-                    }
-                }
-                (13, 0x51) => id = Some((link, report)),
-                (13, 0x54) => contacts = true,
-                _ => (),
+            // Match Y in the same collection (or ancestor) on the same Report ID.
+            let Some(y_link) = find_value_link(&vals, &nodes, xc.report_id, xc.link_collection, 1, 0x31) else {
+                continue;
+            };
+            let yc = vals.iter().find(|v| {
+                v.report_id == xc.report_id
+                    && v.usage_page == 1
+                    && v.link_collection == y_link
+                    && v.matches_usage(0x31)
+            });
+            let Some(yc) = yc else { continue };
+
+            let id_link = find_value_link(&vals, &nodes, xc.report_id, xc.link_collection, 13, 0x51);
+            // Tip Switch (0x42) preferred, fallback to In Range (0x32), then Confidence (0x47).
+            let (tip_link, tip_usage) = if let Some(l) = find_button_link(&buttons, &nodes, xc.report_id, xc.link_collection, 0x42) {
+                (Some(l), 0x42)
+            } else if let Some(l) = find_button_link(&buttons, &nodes, xc.report_id, xc.link_collection, 0x32) {
+                (Some(l), 0x32)
+            } else if let Some(l) = find_button_link(&buttons, &nodes, xc.report_id, xc.link_collection, 0x47) {
+                (Some(l), 0x47)
+            } else {
+                (None, 0)
+            };
+            // Contact Count (0x54) may live in root collection 0 OR any sibling/sub-collection sharing ReportID!
+            let count_link = vals
+                .iter()
+                .find(|v| v.report_id == xc.report_id && v.usage_page == 13 && v.matches_usage(0x54))
+                .map(|v| v.link_collection);
+
+            if best_bounds.is_none() && xc.logical_max > xc.logical_min && yc.logical_max > yc.logical_min {
+                best_bounds = Some(DeviceBounds {
+                    x_min: xc.logical_min,
+                    x_max: xc.logical_max,
+                    y_min: yc.logical_min,
+                    y_max: yc.logical_max,
+                });
             }
+            if phys_x.is_none() {
+                phys_x = decode_physical_mm(xc);
+            }
+            if phys_y.is_none() {
+                phys_y = decode_physical_mm(yc);
+            }
+
+            slots.push(ContactSlot {
+                report_id: xc.report_id,
+                x_link: xc.link_collection,
+                y_link,
+                x_page: xc.usage_page,
+                y_page: yc.usage_page,
+                x_bits: xc.bit_size,
+                y_bits: yc.bit_size,
+                x_lmin: xc.logical_min,
+                y_lmin: yc.logical_min,
+                id_link,
+                tip_link,
+                tip_usage,
+                count_link,
+            });
         }
-        let (link, report) = xy?;
-        if y? != (link, report) || id? != (link, report) || !contacts {
-            return None;
+
+        // If descriptor exposed finger slots WITH Tip Switch/Contact ID, drop any stray non-finger summary slot.
+        let has_rich_slot = slots.iter().any(|s| s.tip_link.is_some() && s.id_link.is_some());
+        if has_rich_slot {
+            slots.retain(|s| s.tip_link.is_some() || s.id_link.is_some());
         }
-        let bounds = match (x_bounds, y_bounds) {
-            (Some((x_min, x_max)), Some((y_min, y_max))) => Some(DeviceBounds {
-                x_min,
-                x_max,
-                y_min,
-                y_max,
-            }),
+
+        let mut report_ids: Vec<u8> = slots.iter().map(|s| s.report_id).collect();
+        report_ids.sort_unstable();
+        report_ids.dedup();
+
+        let physical_mm = match (phys_x, phys_y) {
+            (Some(w), Some(h)) => Some((w, h)),
             _ => None,
         };
-        Some((Self { data, link, report }, bounds))
+
+        if slots.is_empty() {
+            let summary = DeviceSummary {
+                id,
+                label,
+                vid,
+                pid,
+                usage_page: caps.usage_page,
+                usage: caps.usage,
+                mode: "Unsupported layout".into(),
+                slots: 0,
+                report_ids: vec![],
+                bounds: None,
+                physical_mm,
+                supported: false,
+                note: format!(
+                    "Found {} value caps & {} button caps, but no linked X/Y contact slot.",
+                    vals.len(),
+                    buttons.len()
+                ),
+                path,
+            };
+            return (None, Some(summary));
+        }
+
+        let has_count = slots.iter().any(|s| s.count_link.is_some());
+        let mode = if slots.len() >= 2 {
+            format!("Parallel/Hybrid · {} slots", slots.len())
+        } else if has_count {
+            "Serial · 1 slot".into()
+        } else {
+            "Direct · 1 slot".into()
+        };
+
+        let summary = DeviceSummary {
+            id,
+            label,
+            vid,
+            pid,
+            usage_page: caps.usage_page,
+            usage: caps.usage,
+            mode,
+            slots: slots.len(),
+            report_ids,
+            bounds: best_bounds,
+            physical_mm,
+            supported: true,
+            note: "Ready".into(),
+            path,
+        };
+
+        let dev = Self {
+            id,
+            data,
+            slots,
+            bounds: best_bounds,
+            expected_contacts: 0,
+            seen_in_frame: 0,
+        };
+        (Some(dev), Some(summary))
     }
 
-    unsafe fn decode(&self, r: *const u8, len: u32) -> Option<Contact> {
-        if len == 0 || *r != self.report {
-            return None;
+    unsafe fn decode_into(&mut self, r: *const u8, len: u32, out: &mut Vec<Contact>) {
+        if len == 0 {
+            return;
         }
+        let report_id = *r;
         let d = self.data.as_ptr() as *const c_void;
-        let read = |page, link, usage| {
-            let mut v = 0u32;
-            if HidP_GetUsageValue(0, page, link, usage, &mut v, d, r, len) == OK {
-                Some(v)
-            } else {
-                None
+        let alt = GetAsyncKeyState(0x12) < 0;
+        let shift = GetAsyncKeyState(0x10) < 0;
+        let now = Instant::now();
+
+        let mut matching_slots = 0usize;
+        let mut reported_count: Option<u32> = None;
+        let mut decoded_batch: Vec<(i32, i32, u32, bool)> = Vec::with_capacity(self.slots.len());
+
+        for (slot_idx, slot) in self.slots.iter().enumerate() {
+            if slot.report_id != report_id {
+                continue;
             }
-        };
-        let x = read(1, self.link, 0x30)?;
-        let y = read(1, self.link, 0x31)?;
-        let id = read(13, self.link, 0x51)?;
-        let count = read(13, 0, 0x54)?;
-        let mut usages = [0u16; 32];
-        let mut n = 32u32;
-        if HidP_GetUsages(0, 13, self.link, usages.as_mut_ptr(), &mut n, d, r, len) != OK {
-            return None;
+            matching_slots += 1;
+
+            if reported_count.is_none() {
+                if let Some(cl) = slot.count_link {
+                    let mut cv = 0u32;
+                    if HidP_GetUsageValue(HIDP_INPUT, 13, cl, 0x54, &mut cv, d, r, len)
+                        == HIDP_STATUS_SUCCESS
+                    {
+                        reported_count = Some(cv);
+                    }
+                }
+            }
+
+            let mut rx = 0u32;
+            let mut ry = 0u32;
+            if HidP_GetUsageValue(HIDP_INPUT, slot.x_page, slot.x_link, 0x30, &mut rx, d, r, len)
+                != HIDP_STATUS_SUCCESS
+                || HidP_GetUsageValue(
+                    HIDP_INPUT,
+                    slot.y_page,
+                    slot.y_link,
+                    0x31,
+                    &mut ry,
+                    d,
+                    r,
+                    len,
+                ) != HIDP_STATUS_SUCCESS
+            {
+                continue;
+            }
+            let x = decode_coord(rx, slot.x_bits, slot.x_lmin);
+            let y = decode_coord(ry, slot.y_bits, slot.y_lmin);
+
+            let contact_id = if let Some(il) = slot.id_link {
+                let mut iv = 0u32;
+                if HidP_GetUsageValue(HIDP_INPUT, 13, il, 0x51, &mut iv, d, r, len)
+                    == HIDP_STATUS_SUCCESS
+                {
+                    iv
+                } else {
+                    slot_idx as u32
+                }
+            } else {
+                slot_idx as u32
+            };
+
+            let down = if let Some(tl) = slot.tip_link {
+                let mut usages = [0u16; 32];
+                let mut un = 32u32;
+                if HidP_GetUsages(
+                    HIDP_INPUT,
+                    13,
+                    tl,
+                    usages.as_mut_ptr(),
+                    &mut un,
+                    d,
+                    r,
+                    len,
+                ) == HIDP_STATUS_SUCCESS
+                {
+                    usages[..un as usize].contains(&slot.tip_usage)
+                } else {
+                    false
+                }
+            } else {
+                reported_count.unwrap_or(0) > 0
+            };
+
+            decoded_batch.push((x, y, contact_id, down));
         }
-        Some(Contact {
-            x: x as i32,
-            y: y as i32,
-            id,
-            count,
-            down: usages[..n as usize].contains(&0x42),
-            time: Instant::now(),
-            alt: GetAsyncKeyState(0x12) < 0,
-            shift: GetAsyncKeyState(0x10) < 0,
-        })
+
+        if matching_slots == 0 {
+            return;
+        }
+
+        let down_in_packet = decoded_batch.iter().filter(|c| c.3).count() as u32;
+        let effective_count = match reported_count {
+            Some(0) => {
+                // Hybrid-mode continuation report: keep expected_contacts until frame finishes.
+                if down_in_packet > 0 && self.seen_in_frame < self.expected_contacts {
+                    self.seen_in_frame = self
+                        .seen_in_frame
+                        .saturating_add(decoded_batch.len() as u32);
+                    self.expected_contacts.max(down_in_packet)
+                } else {
+                    self.expected_contacts = 0;
+                    self.seen_in_frame = 0;
+                    down_in_packet
+                }
+            }
+            Some(c) => {
+                self.expected_contacts = c;
+                self.seen_in_frame = decoded_batch.len() as u32;
+                c.max(down_in_packet)
+            }
+            None => down_in_packet,
+        };
+
+        // In Parallel mode (multiple slots in one report):
+        // - Emit active down contacts (so 1-finger and multi-finger blocking both work accurately)
+        // - If all fingers lifted, emit a single clean lift contact.
+        if matching_slots > 1 {
+            if down_in_packet > 0 {
+                for (x, y, id, down) in decoded_batch {
+                    if down {
+                        out.push(Contact {
+                            device_id: self.id,
+                            x,
+                            y,
+                            id,
+                            count: effective_count,
+                            down: true,
+                            bounds: self.bounds,
+                            time: now,
+                            alt,
+                            shift,
+                        });
+                    }
+                }
+            } else if let Some((x, y, id, _)) = decoded_batch.into_iter().next() {
+                out.push(Contact {
+                    device_id: self.id,
+                    x,
+                    y,
+                    id,
+                    count: 0,
+                    down: false,
+                    bounds: self.bounds,
+                    time: now,
+                    alt,
+                    shift,
+                });
+            }
+        } else {
+            for (x, y, id, down) in decoded_batch {
+                out.push(Contact {
+                    device_id: self.id,
+                    x,
+                    y,
+                    id,
+                    count: effective_count,
+                    down,
+                    bounds: self.bounds,
+                    time: now,
+                    alt,
+                    shift,
+                });
+            }
+        }
+    }
+}
+
+/// Scans all currently connected HID digitizer/touchpad devices via `GetRawInputDeviceList`
+/// and returns summaries for diagnostics and proactive auto-calibration.
+pub fn enumerate_devices() -> Vec<DeviceSummary> {
+    let mut out = Vec::new();
+    unsafe {
+        let mut count = 0u32;
+        if GetRawInputDeviceList(null_mut(), &mut count, size_of::<RawInputDeviceList>() as u32)
+            == u32::MAX
+            || count == 0
+        {
+            return out;
+        }
+        let mut list = vec![
+            RawInputDeviceList {
+                device: 0,
+                kind: 0,
+            };
+            count as usize
+        ];
+        let got = GetRawInputDeviceList(
+            list.as_mut_ptr(),
+            &mut count,
+            size_of::<RawInputDeviceList>() as u32,
+        );
+        if got == u32::MAX {
+            return out;
+        }
+        for entry in list.into_iter().take(got as usize) {
+            if entry.kind != RIM_TYPEHID {
+                continue;
+            }
+            let (_, summary) = Device::inspect(entry.device);
+            if let Some(s) = summary {
+                out.push(s);
+            }
+        }
+    }
+    // Sort supported Precision Touchpads first.
+    out.sort_by_key(|s| (!s.supported, s.usage != 5, s.label.clone()));
+    out
+}
+
+/// Builds a human-readable diagnostics report for troubleshooting any laptop or external trackpad.
+pub fn format_diagnostics(devices: &[DeviceSummary], raw_ok: bool, hook_ok: bool) -> String {
+    let mut s = String::new();
+    s.push_str(&format!(
+        "FluxPad Device Diagnostics (Windows build {}, RawInput={}, AltHook={})\n",
+        crate::win_theme::windows_build(),
+        raw_ok,
+        hook_ok
+    ));
+    if devices.is_empty() {
+        s.push_str("No HID digitizer/touchpad devices exposed by Windows.\n");
+        return s;
+    }
+    for (i, d) in devices.iter().enumerate() {
+        let bounds = d
+            .bounds
+            .map(|b| format!("X:{}..{} Y:{}..{}", b.x_min, b.x_max, b.y_min, b.y_max))
+            .unwrap_or_else(|| "none".into());
+        let phys = d
+            .physical_mm
+            .map(|(w, h)| format!("{w:.0}x{h:.0} mm"))
+            .unwrap_or_else(|| "unknown".into());
+        s.push_str(&format!(
+            "[{}] {} (VID={:04X} PID={:04X}) | supported={} | page=0x{:02X} usage=0x{:02X} | mode={} | slots={} | reports={:?} | bounds={} | size={} | {}\n    path={}\n",
+            i + 1,
+            d.label,
+            d.vid,
+            d.pid,
+            d.supported,
+            d.usage_page,
+            d.usage,
+            d.mode,
+            d.slots,
+            d.report_ids,
+            bounds,
+            phys,
+            d.note,
+            d.path
+        ));
+    }
+    s
+}
+
+pub fn copy_to_clipboard(text: &str) {
+    unsafe {
+        if OpenClipboard(0) == 0 {
+            return;
+        }
+        EmptyClipboard();
+        let utf16: Vec<u16> = text.encode_utf16().chain(Some(0)).collect();
+        let bytes = utf16.len() * 2;
+        let mem = GlobalAlloc(0x0002, bytes); // GMEM_MOVEABLE
+        if mem != 0 {
+            let ptr = GlobalLock(mem) as *mut u16;
+            if !ptr.is_null() {
+                std::ptr::copy_nonoverlapping(utf16.as_ptr(), ptr, utf16.len());
+                GlobalUnlock(mem);
+                SetClipboardData(13, mem); // CF_UNICODETEXT
+            }
+        }
+        CloseClipboard();
     }
 }
 
@@ -399,18 +1189,48 @@ pub fn request_reregister() {
 thread_local! {
     static DEVICES: RefCell<HashMap<Handle, Device>> = RefCell::new(HashMap::new());
     static RAW_BUF: RefCell<Vec<u64>> = RefCell::new(Vec::with_capacity(64));
+    static CONTACT_BUF: RefCell<Vec<Contact>> = RefCell::new(Vec::with_capacity(8));
 }
 
 unsafe fn register_raw(hwnd: Handle) -> bool {
+    // Register for Precision Touch Pads (UsagePage 0x0D, Usage 0x05) with background sink
+    // + hotplug arrival/removal notifications (RIDEV_DEVNOTIFY).
     let r = Registration {
         page: 13,
         usage: 5,
-        flags: 0x100, // RIDEV_INPUTSINK — always receive even when unfocused/in tray
+        flags: RIDEV_INPUTSINK | RIDEV_DEVNOTIFY,
         target: hwnd,
     };
-    let ok = RegisterRawInputDevices(&r, 1, size_of::<Registration>() as u32) != 0;
+    let mut ok = RegisterRawInputDevices(&r, 1, size_of::<Registration>() as u32) != 0;
+    if !ok {
+        // Fallback without RIDEV_DEVNOTIFY on older/restricted configurations.
+        let r_fallback = Registration {
+            page: 13,
+            usage: 5,
+            flags: RIDEV_INPUTSINK,
+            target: hwnd,
+        };
+        ok = RegisterRawInputDevices(&r_fallback, 1, size_of::<Registration>() as u32) != 0;
+    }
     RAW_OK.store(ok, Ordering::Release);
     ok
+}
+
+fn publish_enumerated_devices() {
+    let summaries = enumerate_devices();
+    if let Some(tx) = SEND.get() {
+        for s in &summaries {
+            if s.supported {
+                if let Some(b) = s.bounds {
+                    let _ = tx.try_send(RawEvent::DeviceBounds {
+                        device_id: s.id,
+                        bounds: b,
+                    });
+                }
+            }
+        }
+        let _ = tx.try_send(RawEvent::DevicesChanged(summaries));
+    }
 }
 
 // Ultra-fast (<1 us) non-blocking keyboard hook that only observes Alt, Shift, and Esc
@@ -486,11 +1306,14 @@ unsafe extern "system" fn wnd(hwnd: Handle, msg: u32, w: usize, l: isize) -> isi
                 return 0;
             }
         }
-        WM_POWERBROADCAST | WM_DEVICECHANGE | WM_REREGISTER => {
-            // Laptop wake from sleep/hibernate or touchpad driver reset:
-            // flush stale HID handles, re-register Raw Input, and reset engine track state.
+        WM_INPUT_DEVICE_CHANGE | WM_POWERBROADCAST | WM_DEVICECHANGE | WM_REREGISTER => {
+            // Hot-plug external trackpad, sleep/wake resume, or driver reset:
+            // flush stale HID handles, re-register Raw Input, re-scan devices, and reset track state.
             DEVICES.with(|cache| cache.borrow_mut().clear());
-            register_raw(hwnd);
+            if matches!(msg, WM_POWERBROADCAST | WM_REREGISTER | WM_DEVICECHANGE) {
+                register_raw(hwnd);
+            }
+            publish_enumerated_devices();
             if let Some(tx) = SEND.get() {
                 let _ = tx.try_send(RawEvent::Reset);
             }
@@ -520,7 +1343,7 @@ unsafe extern "system" fn wnd(hwnd: Handle, msg: u32, w: usize, l: isize) -> isi
                     return;
                 }
                 let head = &*(buf.as_ptr() as *const Header);
-                if head.kind != 2 {
+                if head.kind != RIM_TYPEHID {
                     return;
                 }
                 let p = (buf.as_ptr() as *const u8).add(hs as usize);
@@ -532,23 +1355,35 @@ unsafe extern "system" fn wnd(hwnd: Handle, msg: u32, w: usize, l: isize) -> isi
                 DEVICES.with(|cache| {
                     let mut cache = cache.borrow_mut();
                     if !cache.contains_key(&head.device) {
-                        if let Some((d, bounds)) = Device::open(head.device) {
-                            cache.insert(head.device, d);
-                            if let (Some(b), Some(tx)) = (bounds, SEND.get()) {
-                                let _ = tx.try_send(RawEvent::DeviceBounds(b));
+                        let (dev, summary) = Device::inspect(head.device);
+                        if let Some(d) = dev {
+                            if let (Some(b), Some(tx)) = (d.bounds, SEND.get()) {
+                                let _ = tx.try_send(RawEvent::DeviceBounds {
+                                    device_id: d.id,
+                                    bounds: b,
+                                });
                             }
+                            cache.insert(head.device, d);
+                        } else if summary.is_some() {
+                            // Refresh diagnostics if an unrecognized device appeared.
+                            publish_enumerated_devices();
                         }
                     }
-                    if let Some(d) = cache.get(&head.device) {
-                        for i in 0..count {
-                            if let Some(s) = d.decode(p.add(8 + (i * stride) as usize), stride) {
-                                LAST_ALT.store(s.alt, Ordering::Release);
-                                LAST_SHIFT.store(s.shift, Ordering::Release);
-                                if let Some(tx) = SEND.get() {
+                    if let Some(d) = cache.get_mut(&head.device) {
+                        CONTACT_BUF.with(|cb| {
+                            let mut out = cb.borrow_mut();
+                            out.clear();
+                            for i in 0..count {
+                                d.decode_into(p.add(8 + (i * stride) as usize), stride, &mut out);
+                            }
+                            if let Some(tx) = SEND.get() {
+                                for s in out.iter().copied() {
+                                    LAST_ALT.store(s.alt, Ordering::Release);
+                                    LAST_SHIFT.store(s.shift, Ordering::Release);
                                     let _ = tx.try_send(RawEvent::Touch(s));
                                 }
                             }
-                        }
+                        });
                     }
                 });
             });
@@ -632,7 +1467,6 @@ pub fn start() -> Result<mpsc::Receiver<RawEvent>, String> {
     thread::Builder::new()
         .name("fluxpad-input".into())
         .spawn(move || unsafe {
-            // Keep Raw Input + Alt watcher snappy even under heavy system load.
             SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
 
             let name = wide("FluxPadRaw");
@@ -679,6 +1513,8 @@ pub fn start() -> Result<mpsc::Receiver<RawEvent>, String> {
             let hook = SetWindowsHookExW(WH_KEYBOARD_LL, kb_hook, instance, 0);
             HOOK_OK.store(hook != 0, Ordering::Release);
             add_tray(hwnd);
+            // Proactively discover every connected touchpad before the first touch!
+            publish_enumerated_devices();
             let _ = ready.send(Ok(()));
 
             let mut msg: Msg = zeroed();
@@ -704,7 +1540,7 @@ pub fn active_monitor_rect() -> (i32, i32, i32, i32) {
     unsafe {
         let mut pt = PointI { x: 0, y: 0 };
         GetCursorPos(&mut pt);
-        let mon = MonitorFromPoint(pt, 2); // MONITOR_DEFAULTTONEAREST
+        let mon = MonitorFromPoint(pt, 2);
         if mon != 0 {
             let mut mi: MonitorInfo = zeroed();
             mi.cb_size = size_of::<MonitorInfo>() as u32;
@@ -745,7 +1581,7 @@ unsafe fn add_tray(hwnd: Handle) {
     n.size = size_of::<NotifyIcon>() as u32;
     n.hwnd = hwnd;
     n.id = 1;
-    n.flags = 1 | 2 | 4; // NIF_MESSAGE | NIF_ICON | NIF_TIP
+    n.flags = 1 | 2 | 4;
     n.callback = WM_TRAY;
     let custom = crate::icon::create_tray_hicon(32);
     n.icon = if custom != 0 {
@@ -778,5 +1614,34 @@ pub fn remove_tray() {
             n.id = 1;
             Shell_NotifyIconW(2, &n);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hid_struct_sizes_match_windows_sdk_x64() {
+        assert_eq!(size_of::<HidpCaps>(), 64);
+        assert_eq!(size_of::<HidpValueCaps>(), 72);
+        assert_eq!(size_of::<HidpButtonCaps>(), 72);
+        assert_eq!(size_of::<HidpLinkCollectionNode>(), 24);
+        assert_eq!(size_of::<RidDeviceInfo>(), 32);
+        assert_eq!(std::mem::offset_of!(HidpValueCaps, logical_min), 40);
+        assert_eq!(std::mem::offset_of!(HidpValueCaps, logical_max), 44);
+        assert_eq!(std::mem::offset_of!(HidpValueCaps, u0), 56);
+        assert_eq!(std::mem::offset_of!(HidpButtonCaps, u0), 56);
+    }
+
+    #[test]
+    fn decode_signed_and_unsigned_coords() {
+        // Apple Magic Trackpad style signed 16-bit (-3678..3934)
+        let neg_100 = (-100i16 as u16) as u32;
+        assert_eq!(decode_coord(neg_100, 16, -3678), -100);
+        assert_eq!(decode_coord(3512, 16, 0), 3512);
+        // 12-bit signed (-500)
+        let neg_12 = ((-500i32) & 0x0FFF) as u32;
+        assert_eq!(decode_coord(neg_12, 12, -2048), -500);
     }
 }

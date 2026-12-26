@@ -75,6 +75,23 @@ Remove-Item -Path $startMenu -Force
 }
 
 fn main() {
+    if std::env::args().any(|a| a == "--probe-devices") {
+        let devices = input::enumerate_devices();
+        let report = input::format_diagnostics(&devices, true, true);
+        // Attach to parent console so output prints cleanly in PowerShell/cmd even in windows subsystem builds.
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn AttachConsole(pid: u32) -> i32;
+        }
+        unsafe {
+            AttachConsole(u32::MAX);
+        }
+        print!("{report}");
+        let out_path = core::settings_dir().join("device-diagnostics.txt");
+        let _ = std::fs::create_dir_all(core::settings_dir());
+        let _ = std::fs::write(&out_path, &report);
+        return;
+    }
     if std::env::args().any(|a| a == "--uninstall") {
         run_uninstall();
         return;
