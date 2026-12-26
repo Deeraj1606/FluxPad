@@ -1,0 +1,10 @@
+/target
+/installer/target
+/uninstaller/target
+/dist/*.exe
+*.pdb
+*.tmp
+*.log
+fetch_deps.py
+.DS_Store
+Thumbs.db
