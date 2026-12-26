@@ -241,6 +241,47 @@ pub fn paste_signature(name: &str, auto_paste: bool) -> Result<String, String> {
     }
 }
 
+/// Converts RGBA signature PNG bytes into a white-backed bottom-up 32-bit `CF_DIB` payload
+/// so legacy apps that ignore the `"PNG"` clipboard format still paste cleanly.
+fn png_to_cf_dib(png_bytes: &[u8]) -> Option<Vec<u8>> {
+    let decoder = png::Decoder::new(std::io::Cursor::new(png_bytes));
+    let mut reader = decoder.read_info().ok()?;
+    let mut buf = vec![0u8; reader.output_buffer_size()?];
+    let info = reader.next_frame(&mut buf).ok()?;
+    let w = info.width as usize;
+    let h = info.height as usize;
+    if w == 0 || h == 0 || info.color_type != png::ColorType::Rgba {
+        return None;
+    }
+    let header_len = 40usize;
+    let mut dib = vec![0u8; header_len + w * h * 4];
+    dib[0..4].copy_from_slice(&40u32.to_le_bytes()); // biSize
+    dib[4..8].copy_from_slice(&(w as i32).to_le_bytes()); // biWidth
+    dib[8..12].copy_from_slice(&(h as i32).to_le_bytes()); // biHeight (positive = bottom-up)
+    dib[12..14].copy_from_slice(&1u16.to_le_bytes()); // biPlanes
+    dib[14..16].copy_from_slice(&32u16.to_le_bytes()); // biBitCount
+    // Composite RGBA over crisp white for legacy non-alpha targets.
+    let stride = w * 4;
+    for y in 0..h {
+        let src_row = (h - 1 - y) * stride;
+        let dst_row = header_len + y * stride;
+        for x in 0..w {
+            let s = src_row + x * 4;
+            let d = dst_row + x * 4;
+            let a = buf[s + 3] as f32 / 255.0;
+            let inv = 1.0 - a;
+            let r = (buf[s] as f32 * a + 255.0 * inv).round().clamp(0.0, 255.0) as u8;
+            let g = (buf[s + 1] as f32 * a + 255.0 * inv).round().clamp(0.0, 255.0) as u8;
+            let b = (buf[s + 2] as f32 * a + 255.0 * inv).round().clamp(0.0, 255.0) as u8;
+            dib[d] = b;
+            dib[d + 1] = g;
+            dib[d + 2] = r;
+            dib[d + 3] = 255;
+        }
+    }
+    Some(dib)
+}
+
 fn put_png_on_clipboard(png_bytes: &[u8]) -> Result<(), String> {
     #[link(name = "user32")]
     extern "system" {
@@ -255,26 +296,78 @@ fn put_png_on_clipboard(png_bytes: &[u8]) -> Result<(), String> {
         fn GlobalAlloc(flags: u32, bytes: usize) -> isize;
         fn GlobalLock(mem: isize) -> *mut u8;
         fn GlobalUnlock(mem: isize) -> i32;
+        fn GlobalFree(mem: isize) -> isize;
     }
+    let set_bytes = |fmt: u32, data: &[u8]| unsafe {
+        if fmt == 0 || data.is_empty() {
+            return;
+        }
+        let h = GlobalAlloc(0x0002, data.len());
+        if h != 0 {
+            let p = GlobalLock(h);
+            if !p.is_null() {
+                std::ptr::copy_nonoverlapping(data.as_ptr(), p, data.len());
+                GlobalUnlock(h);
+                if SetClipboardData(fmt, h) == 0 {
+                    GlobalFree(h);
+                }
+            } else {
+                GlobalFree(h);
+            }
+        }
+    };
     unsafe {
-        if OpenClipboard(0) == 0 {
-            return Err("Could not open clipboard.".into());
+        let mut opened = false;
+        for _ in 0..6 {
+            if OpenClipboard(0) != 0 {
+                opened = true;
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        if !opened {
+            return Err("Could not open clipboard (busy in another app).".into());
         }
         EmptyClipboard();
         let fmt_name: Vec<u16> = "PNG\0".encode_utf16().collect();
         let png_fmt = RegisterClipboardFormatW(fmt_name.as_ptr());
-        if png_fmt != 0 {
-            let h = GlobalAlloc(0x0002, png_bytes.len());
-            if h != 0 {
-                let p = GlobalLock(h);
-                if !p.is_null() {
-                    std::ptr::copy_nonoverlapping(png_bytes.as_ptr(), p, png_bytes.len());
-                    GlobalUnlock(h);
-                    SetClipboardData(png_fmt, h);
-                }
-            }
+        set_bytes(png_fmt, png_bytes);
+        if let Some(dib) = png_to_cf_dib(png_bytes) {
+            set_bytes(8, &dib); // CF_DIB fallback
         }
         CloseClipboard();
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn signature_render_and_cf_dib_fallback() {
+        let strokes = vec![vec![
+            Point { x: 0.1, y: 0.5 },
+            Point { x: 0.5, y: 0.2 },
+            Point { x: 0.9, y: 0.6 },
+        ]];
+        let rgba = render_signature_rgba(&strokes, InkColor::Blue, 3.0, 120, 60);
+        assert_eq!(rgba.len(), 120 * 60 * 4);
+        assert!(rgba.chunks_exact(4).any(|p| p[3] > 0), "expected ink pixels");
+
+        let mut png_bytes = Vec::new();
+        {
+            let mut enc = png::Encoder::new(&mut png_bytes, 120, 60);
+            enc.set_color(png::ColorType::Rgba);
+            enc.set_depth(png::BitDepth::Eight);
+            let mut w = enc.write_header().unwrap();
+            w.write_image_data(&rgba).unwrap();
+            w.finish().unwrap();
+        }
+        let dib = png_to_cf_dib(&png_bytes).expect("CF_DIB should decode");
+        assert_eq!(dib.len(), 40 + 120 * 60 * 4);
+        assert_eq!(u32::from_le_bytes([dib[0], dib[1], dib[2], dib[3]]), 40);
+        // Transparent background pixel composited onto crisp white!
+        assert_eq!(&dib[40..44], &[255, 255, 255, 255]);
+    }
 }

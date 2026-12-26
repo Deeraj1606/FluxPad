@@ -198,6 +198,38 @@ pub fn execute_fast(a: Action) -> ActionOutcome {
             },
             Err(e) => ActionOutcome::err(e),
         },
+        Action::MuteActiveApp => match win_actions::toggle_active_app_mute() {
+            Ok(msg) => ActionOutcome::ok(msg, true),
+            Err(e) => ActionOutcome::err(e),
+        },
+        Action::SwitchResolvePage(page) => {
+            if let Some(hk) = page.hotkey() {
+                if let Err(e) = win_actions::send_hotkey(hk) {
+                    return ActionOutcome::err(e);
+                }
+            }
+            ActionOutcome::ok(format!("Resolve · {}", page.label()), false)
+        }
+        Action::OpenResolveItem {
+            name,
+            folder,
+            is_folder,
+        } => {
+            // In Resolve Project Manager, copy name + trigger search filter (`Ctrl+F`) and type it cleanly!
+            crate::input::copy_to_clipboard(&name);
+            let _ = win_actions::send_hotkey("Ctrl+F");
+            std::thread::sleep(std::time::Duration::from_millis(85));
+            let _ = win_actions::send_hotkey("Ctrl+A");
+            let _ = win_actions::type_unicode_text(&name);
+            let msg = if is_folder {
+                format!("Folder: {name}")
+            } else if folder.is_empty() {
+                format!("Project: {name}")
+            } else {
+                format!("{folder} / {name}")
+            };
+            ActionOutcome::ok(msg, true)
+        }
         Action::SwitchAudioOutput => match win_actions::switch_audio_output() {
             Ok(msg) => {
                 // Invalidate cached endpoint so next volume swipe targets the new device.
@@ -208,7 +240,9 @@ pub fn execute_fast(a: Action) -> ActionOutcome {
         },
         Action::VirtualDesktop(d) => {
             let combo = if d < 0 { "Win+Ctrl+Left" } else { "Win+Ctrl+Right" };
-            let _ = win_actions::send_hotkey(combo);
+            if let Err(e) = win_actions::send_hotkey(combo) {
+                return ActionOutcome::err(e);
+            }
             ActionOutcome::ok(
                 if d < 0 {
                     "Previous desktop".into()
@@ -236,38 +270,42 @@ pub fn execute_fast(a: Action) -> ActionOutcome {
             Ok(msg) => ActionOutcome::ok(msg, false),
             Err(e) => ActionOutcome::err(e),
         },
-        Action::ShowDesktop => {
-            let _ = win_actions::send_hotkey("Win+D");
-            ActionOutcome::ok("Toggled desktop".into(), false)
-        }
-        Action::TaskView => {
-            let _ = win_actions::send_hotkey("Win+Tab");
-            ActionOutcome::ok("Task View".into(), false)
-        }
-        Action::SnipScreen => {
-            let _ = win_actions::send_hotkey("Win+Shift+S");
-            ActionOutcome::ok("Snip screen".into(), true)
-        }
-        Action::ClipboardHistory => {
-            let _ = win_actions::send_hotkey("Win+V");
-            ActionOutcome::ok("Clipboard history".into(), false)
-        }
-        Action::EmojiPicker => {
-            let _ = win_actions::send_hotkey("Win+.");
-            ActionOutcome::ok("Emoji picker".into(), false)
-        }
+        Action::ShowDesktop => match win_actions::send_hotkey("Win+D") {
+            Ok(_) => ActionOutcome::ok("Toggled desktop".into(), false),
+            Err(e) => ActionOutcome::err(e),
+        },
+        Action::TaskView => match win_actions::send_hotkey("Win+Tab") {
+            Ok(_) => ActionOutcome::ok("Task View".into(), false),
+            Err(e) => ActionOutcome::err(e),
+        },
+        Action::SnipScreen => match win_actions::send_hotkey("Win+Shift+S") {
+            Ok(_) => ActionOutcome::ok("Snip screen".into(), false),
+            Err(e) => ActionOutcome::err(e),
+        },
+        Action::ClipboardHistory => match win_actions::send_hotkey("Win+V") {
+            Ok(_) => ActionOutcome::ok("Clipboard history".into(), false),
+            Err(e) => ActionOutcome::err(e),
+        },
+        Action::EmojiPicker => match win_actions::send_hotkey("Win+.") {
+            Ok(_) => ActionOutcome::ok("Emoji picker".into(), false),
+            Err(e) => ActionOutcome::err(e),
+        },
         Action::ToggleDarkMode => match win_actions::toggle_windows_dark_mode() {
             Ok(msg) => ActionOutcome::ok(msg, true),
             Err(e) => ActionOutcome::err(e),
         },
-        Action::SnapWindow(dir) => {
-            let _ = win_actions::send_hotkey(dir.hotkey());
-            ActionOutcome::ok(dir.label().into(), false)
-        }
+        Action::SnapWindow(dir) => match win_actions::send_hotkey(dir.hotkey()) {
+            Ok(_) => ActionOutcome::ok(dir.label().into(), false),
+            Err(e) => ActionOutcome::err(e),
+        },
         // Engine intercepts these higher-level mode actions directly.
-        Action::RunWorkflow { .. } | Action::WriteWords | Action::OpenRoulette | Action::None => {
-            ActionOutcome::ok(String::new(), false)
-        }
+        Action::RunWorkflow { .. }
+        | Action::WriteWords
+        | Action::OpenRoulette
+        | Action::OpenResolvePageSwitcher
+        | Action::OpenResolveHome
+        | Action::OpenResolveRecentProjects
+        | Action::None => ActionOutcome::ok(String::new(), false),
     }
 }
 

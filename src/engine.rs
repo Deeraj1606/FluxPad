@@ -1,7 +1,10 @@
-//! FluxPad v2.0 dedicated always-awake backend gesture engine thread.
-//! Completely decoupled from the egui/OpenGL UI thread: handles per-app auto-switching
-//! (DaVinci Resolve, Premiere Pro, VS Code, Browser, custom), 10-slot Liquid Glass Roulette,
-//! Write Words offline handwriting, chained If/Else automations, cursor lock, and overlays.
+//! FluxPad v2.1 dedicated always-awake backend gesture engine thread.
+//! - Anti-jitter Roulette tracking: finger-count rebase (kills 2->1 centroid jump!),
+//!   30% angular hysteresis, and 75ms pre-liftoff selection lock.
+//! - Seamless DaVinci Resolve integration: real disk library (top 5 recent folders &
+//!   top 3 recent projects), per-page shortcuts & dynamic Roulette across all 8 views,
+//!   live window-title tracking, and instant Shift+2..8 page sync.
+//! - Dynamic 1..=12 slot Roulette wheels, Write words offline bridge, and workflows.
 
 use crate::{
     actions::{self, ActionOutcome},
@@ -10,10 +13,12 @@ use crate::{
     handwriting,
     input::{self, Contact, DeviceBounds, DeviceSummary, RawEvent},
     overlay::{self, OverlayContent},
+    resolve::{self, ResolveLibrary, ResolvePage},
     win_actions, win_theme,
 };
 use std::{
     collections::{HashMap, HashSet, VecDeque},
+    f32::consts::{FRAC_PI_2, TAU},
     sync::{mpsc, Arc, Mutex},
     thread,
     time::{Duration, Instant},
@@ -50,16 +55,20 @@ pub struct UiSnapshot {
     pub training: bool,
     pub samples: Vec<Vec<Point>>,
     pub drawing: Vec<Point>,
+    pub last_gesture_diag: Option<(String, f32, f32, bool)>,
     pub raw_ok: bool,
     pub hook_ok: bool,
     pub brightness_ready: bool,
     pub log: VecDeque<LogEntry>,
     pub trained_gesture: Option<(String, Template)>,
-    // v2.0 telemetry
+    // v2.1 telemetry
     pub active_profile_id: String,
     pub active_profile_name: String,
     pub active_app_exe: String,
     pub active_app_title: String,
+    pub resolve_page: ResolvePage,
+    pub resolve_project: Option<String>,
+    pub resolve_library: ResolveLibrary,
     pub roulette_active: bool,
     pub roulette_selected: Option<usize>,
     pub writing_active: bool,
@@ -92,6 +101,7 @@ impl Default for UiSnapshot {
             training: false,
             samples: Vec::new(),
             drawing: Vec::new(),
+            last_gesture_diag: None,
             raw_ok: false,
             hook_ok: false,
             brightness_ready: false,
@@ -101,6 +111,9 @@ impl Default for UiSnapshot {
             active_profile_name: "Global (Default)".into(),
             active_app_exe: String::new(),
             active_app_title: String::new(),
+            resolve_page: ResolvePage::Edit,
+            resolve_project: None,
+            resolve_library: ResolveLibrary::default(),
             roulette_active: false,
             roulette_selected: None,
             writing_active: false,
@@ -123,6 +136,12 @@ pub enum EngineCmd {
     EnterWriteWords,
     ExitWriteWords,
     PreviewOverlay(OverlayKind),
+    PreviewRoulette {
+        slots: Vec<RouletteSlot>,
+        title: String,
+    },
+    RefreshResolveLibrary,
+    SetResolvePage(ResolvePage),
     RestartInput,
     RefreshRunningApps,
     SetUiVisible(bool),
@@ -165,15 +184,169 @@ struct Track {
     next_seek: Option<Instant>,
     last_level: Option<i32>,
     last_step_y: f32,
-    jkl_state: i8, // -1 J, 0 K, 1 L
+    jkl_state: i8,
 }
 
 struct RouletteState {
     origin: Point,
+    last_centroid: Point,
+    last_count: usize,
     anchor: (i32, i32),
     selected: Option<usize>,
-    slots: [RouletteSlot; 10],
-    profile_name: String,
+    pointer_angle: Option<f32>,
+    smooth_dx: f32,
+    smooth_dy: f32,
+    last_pointer_push: Instant,
+    slots: Vec<RouletteSlot>,
+    title: String,
+    history: VecDeque<(Instant, Option<usize>)>,
+}
+
+impl RouletteState {
+    fn new(origin: Point, count: usize, anchor: (i32, i32), slots: Vec<RouletteSlot>, title: String) -> Self {
+        Self {
+            origin,
+            last_centroid: origin,
+            last_count: count,
+            anchor,
+            selected: None,
+            pointer_angle: None,
+            smooth_dx: 0.0,
+            smooth_dy: 0.0,
+            last_pointer_push: Instant::now(),
+            slots,
+            title,
+            history: VecDeque::with_capacity(24),
+        }
+    }
+
+    /// Rebase origin whenever finger count drops (e.g. 2 -> 1) so the remaining finger
+    /// position does NOT cause a sudden angle jump into an adjacent wedge!
+    /// Returns `(selection_changed, pointer_angle_changed)`.
+    fn track_centroid(&mut self, cur: Point, count: usize, now: Instant) -> (bool, bool) {
+        if count != self.last_count {
+            let jump_x = cur.x - self.last_centroid.x;
+            let jump_y = cur.y - self.last_centroid.y;
+            self.origin.x += jump_x;
+            self.origin.y += jump_y;
+            self.last_centroid = cur;
+            self.last_count = count;
+            return (false, false);
+        }
+        self.last_centroid = cur;
+        let raw_dx = cur.x - self.origin.x;
+        let raw_dy = cur.y - self.origin.y;
+        let step_dist = (raw_dx - self.smooth_dx).hypot(raw_dy - self.smooth_dy);
+        let alpha = if step_dist > 0.045 {
+            0.62
+        } else if step_dist > 0.015 {
+            0.44
+        } else {
+            0.28
+        };
+        self.smooth_dx += alpha * (raw_dx - self.smooth_dx);
+        self.smooth_dy += alpha * (raw_dy - self.smooth_dy);
+        let dx = self.smooth_dx;
+        let dy = self.smooth_dy;
+        let dist = dx.hypot(dy);
+        let n = self.slots.len();
+        if n == 0 {
+            return (false, false);
+        }
+
+        let next_angle = if dist >= 0.014 {
+            Some(dy.atan2(dx))
+        } else {
+            None
+        };
+        let angle_changed = match (self.pointer_angle, next_angle) {
+            (Some(a), Some(b)) => {
+                let mut diff = b - a;
+                if diff > std::f32::consts::PI {
+                    diff -= TAU;
+                } else if diff < -std::f32::consts::PI {
+                    diff += TAU;
+                }
+                diff.abs() > 0.012
+            }
+            (None, None) => false,
+            _ => true,
+        };
+        self.pointer_angle = next_angle;
+
+        let next = compute_roulette_selection(dx, dy, dist, n, self.selected);
+        self.history.push_back((now, next));
+        while self
+            .history
+            .front()
+            .is_some_and(|(t, _)| now.saturating_duration_since(*t) > Duration::from_millis(180))
+        {
+            self.history.pop_front();
+        }
+        let sel_changed = next != self.selected;
+        if sel_changed {
+            self.selected = next;
+        }
+        (sel_changed, angle_changed)
+    }
+
+    /// Picks the pre-liftoff stabilized slot (~75 ms before release) to eliminate
+    /// accidental slip onto the next or previous wedge when fingers lift.
+    fn pick_on_release(&self, now: Instant) -> Option<usize> {
+        // Look for the latest selection at least 65 ms old (before liftoff roll).
+        if let Some((_, sel)) = self
+            .history
+            .iter()
+            .rev()
+            .find(|(t, _)| now.saturating_duration_since(*t) >= Duration::from_millis(65))
+        {
+            return *sel;
+        }
+        self.selected
+    }
+}
+
+/// Pure function (unit-tested!) computing the active Roulette wedge index with:
+/// - Inner cancel deadzone (`0.024`, hysteresis down to `0.017` when already selected)
+/// - Full dynamic support for `1..=12` wedges
+/// - 30% angular hysteresis past boundary before flipping to an adjacent wedge
+pub fn compute_roulette_selection(
+    dx: f32,
+    dy: f32,
+    dist: f32,
+    n: usize,
+    current: Option<usize>,
+) -> Option<usize> {
+    if n == 0 {
+        return None;
+    }
+    let exit_r = if current.is_some() { 0.017 } else { 0.024 };
+    if dist < exit_r {
+        return None;
+    }
+    if n == 1 {
+        return Some(0);
+    }
+    let sector = TAU / n as f32;
+    let half = sector * 0.5;
+    let mut a = dy.atan2(dx) + FRAC_PI_2;
+    if a < 0.0 {
+        a += TAU;
+    }
+    // Check hysteresis: stay on current wedge unless past half + 30% of half-sector.
+    if let Some(cur) = current.filter(|i| *i < n) {
+        let cur_center = cur as f32 * sector;
+        let mut diff = a - cur_center;
+        if diff > std::f32::consts::PI {
+            diff -= TAU;
+        } else if diff < -std::f32::consts::PI {
+            diff += TAU;
+        }
+        if diff.abs() < half * 1.30 {
+            return Some(cur);
+        }
+    }
+    Some((((a + half) / sector).floor() as usize) % n)
 }
 
 enum UnifiedEvent {
@@ -203,7 +376,7 @@ impl EngineHandle {
         let (cmd_tx, cmd_rx) = mpsc::channel::<EngineCmd>();
         let (outcome_tx, outcome_rx) = mpsc::channel::<ActionOutcome>();
 
-        // --- Lane 1: Fast action worker (Audio, Media, Hotkeys, Launch, Mic, Signatures) ---
+        // --- Lane 1: Fast action worker ---
         let (fast_tx, fast_rx) = mpsc::sync_channel::<FastJob>(64);
         let fast_out = outcome_tx.clone();
         thread::Builder::new()
@@ -298,7 +471,7 @@ impl EngineHandle {
             })
             .ok();
 
-        // --- Start Raw Input + Low-level hooks + Foreground watcher thread ---
+        // --- Start Raw Input + Low-level hooks + Foreground & Title watcher ---
         let raw_rx = match input::start() {
             Ok(rx) => Some(rx),
             Err(e) => {
@@ -358,6 +531,7 @@ impl EngineHandle {
 
                 let init_flags: HashSet<String> =
                     initial_config.active_flags.iter().cloned().collect();
+                let resolve_library = resolve::discover_resolve_library();
                 let mut eng = Engine {
                     cfg: initial_config,
                     snap: eng_snap,
@@ -390,6 +564,9 @@ impl EngineHandle {
                     active_exe: String::new(),
                     active_title: String::new(),
                     active_profile_id: "global".into(),
+                    resolve_page: ResolvePage::Edit,
+                    resolve_project: None,
+                    resolve_library,
                     roulette: None,
                     writing_active: false,
                     writing_strokes: Vec::new(),
@@ -397,6 +574,8 @@ impl EngineHandle {
                     writing_text: String::new(),
                     writing_commit_at: None,
                     writing_busy: false,
+                    last_ink_overlay_push: Instant::now() - Duration::from_secs(1),
+                    pending_shell_action: None,
                     flags: Arc::new(Mutex::new(init_flags)),
                 };
 
@@ -406,6 +585,7 @@ impl EngineHandle {
                     s.raw_ok = input::raw_active();
                     s.hook_ok = input::hook_active();
                     s.running_apps = apps;
+                    s.resolve_library = eng.resolve_library.clone();
                 }
 
                 loop {
@@ -506,6 +686,9 @@ struct Engine {
     active_exe: String,
     active_title: String,
     active_profile_id: String,
+    resolve_page: ResolvePage,
+    resolve_project: Option<String>,
+    resolve_library: ResolveLibrary,
     roulette: Option<RouletteState>,
     writing_active: bool,
     writing_strokes: Vec<Vec<Point>>,
@@ -513,12 +696,47 @@ struct Engine {
     writing_text: String,
     writing_commit_at: Option<Instant>,
     writing_busy: bool,
+    last_ink_overlay_push: Instant,
+    pending_shell_action: Option<(Action, Instant)>,
     flags: Arc<Mutex<HashSet<String>>>,
 }
 
 impl Engine {
     fn active_profile(&self) -> &AppProfile {
         self.cfg.match_profile(&self.active_exe)
+    }
+
+    /// Global Top Dock (Alt + 1 finger on Top) is ALWAYS locked globally across every app!
+    /// App- and page-specific shortcuts live exclusively on the 2-finger Roulette wheel.
+    fn current_shortcuts(&self) -> [Action; 4] {
+        let d = AppProfile::default_top_dock();
+        [
+            self.cfg.shortcuts.first().cloned().unwrap_or_else(|| d[0].clone()),
+            self.cfg.shortcuts.get(1).cloned().unwrap_or_else(|| d[1].clone()),
+            self.cfg.shortcuts.get(2).cloned().unwrap_or_else(|| d[2].clone()),
+            self.cfg.shortcuts.get(3).cloned().unwrap_or_else(|| d[3].clone()),
+        ]
+    }
+
+    fn current_roulette(&self) -> (Vec<RouletteSlot>, String) {
+        let prof = self.active_profile();
+        if prof.is_resolve() {
+            if self.resolve_page == ResolvePage::ProjectManager {
+                let slots = self.resolve_library.home_roulette_slots();
+                let title = if !self.resolve_library.top_folders.is_empty() {
+                    "Folders".into()
+                } else {
+                    "Recent".into()
+                };
+                (slots, title)
+            } else {
+                let slots = prof.roulette_for_resolve_page(self.resolve_page);
+                let title = format!("Resolve · {}", self.resolve_page.label());
+                (slots, title)
+            }
+        } else {
+            (prof.roulette.clone(), prof.name.clone())
+        }
     }
 
     fn next_deadline(&self) -> Option<Duration> {
@@ -542,7 +760,23 @@ impl Engine {
                 None => next_tick,
             });
         }
+        if let Some((_, fire_at)) = &self.pending_shell_action {
+            earliest = Some(match earliest {
+                Some(e) => e.min(*fire_at),
+                None => *fire_at,
+            });
+        }
         earliest.map(|t| t.saturating_duration_since(now))
+    }
+
+    fn is_shell_popup(a: &Action) -> bool {
+        matches!(
+            a,
+            Action::ClipboardHistory
+                | Action::EmojiPicker
+                | Action::SnipScreen
+                | Action::TaskView
+        )
     }
 
     fn dispatch(&mut self, action: Action) {
@@ -568,7 +802,47 @@ impl Engine {
                 self.enter_write_words();
             }
             Action::OpenRoulette => {
-                self.open_roulette_at_cursor();
+                let (slots, title) = self.current_roulette();
+                self.open_roulette_custom(slots, title, Some(Duration::from_millis(2400)));
+            }
+            Action::SwitchResolvePage(page) => {
+                self.resolve_page = page;
+                self.sync_resolve_state(true);
+                let _ = self.fast_tx.try_send(FastJob::Action(Action::SwitchResolvePage(page)));
+            }
+            Action::OpenResolvePageSwitcher => {
+                let slots = resolve::page_switcher_slots();
+                self.open_roulette_custom(slots, "Resolve Pages".into(), Some(Duration::from_millis(3200)));
+            }
+            Action::OpenResolveHome => {
+                self.resolve_library = resolve::discover_resolve_library();
+                self.snap.lock().unwrap().resolve_library = self.resolve_library.clone();
+                let slots = self.resolve_library.home_roulette_slots();
+                self.open_roulette_custom(slots, "Folders".into(), Some(Duration::from_millis(3200)));
+            }
+            Action::OpenResolveRecentProjects => {
+                self.resolve_library = resolve::discover_resolve_library();
+                self.snap.lock().unwrap().resolve_library = self.resolve_library.clone();
+                let slots = self.resolve_library.recent_projects_slots();
+                self.open_roulette_custom(slots, "Recent".into(), Some(Duration::from_millis(3200)));
+            }
+            Action::OpenResolveItem {
+                name,
+                folder,
+                is_folder,
+            } => {
+                if is_folder {
+                    // Seamlessly drill into that folder's projects inside the Roulette wheel!
+                    let slots = self.resolve_library.folder_projects_slots(&name);
+                    if slots.len() > 1 {
+                        self.open_roulette_custom(slots, name.clone(), Some(Duration::from_millis(3500)));
+                    }
+                }
+                let _ = self.fast_tx.try_send(FastJob::Action(Action::OpenResolveItem {
+                    name,
+                    folder,
+                    is_folder,
+                }));
             }
             Action::RunWorkflow { id, .. } => {
                 if let Some(wf) = self.cfg.workflows.iter().find(|w| w.id == id).cloned() {
@@ -586,7 +860,25 @@ impl Engine {
                 }
             }
             other => {
-                let _ = self.fast_tx.try_send(FastJob::Action(other));
+                if Self::is_shell_popup(&other) {
+                    // Instantly hide overlay & any active toast so TextInputHost never closes!
+                    overlay::hide_instant();
+                    // If physical Alt/Ctrl/Shift is still held, wait briefly for release so Windows
+                    // Shell popups (Clipboard History / Emoji Picker) never receive Alt-up dismissal!
+                    let mod_held = input::held(0x12)
+                        || input::held(0xA4)
+                        || input::held(0xA5)
+                        || input::held(0x11)
+                        || input::held(0x10);
+                    if mod_held {
+                        self.pending_shell_action =
+                            Some((other, Instant::now() + Duration::from_millis(650)));
+                    } else {
+                        let _ = self.fast_tx.try_send(FastJob::Action(other));
+                    }
+                } else {
+                    let _ = self.fast_tx.try_send(FastJob::Action(other));
+                }
             }
         }
     }
@@ -614,14 +906,36 @@ impl Engine {
         );
     }
 
+    fn active_pad_aspect(&self) -> f32 {
+        let s = self.snap.lock().unwrap();
+        let active_mm = self.active_device_id.and_then(|id| {
+            s.devices
+                .iter()
+                .find(|d| d.id == id)
+                .and_then(|d| d.physical_mm)
+        });
+        let mm = active_mm.or_else(|| {
+            s.devices
+                .iter()
+                .find(|d| d.supported && d.physical_mm.is_some())
+                .and_then(|d| d.physical_mm)
+        });
+        match mm {
+            Some((w, h)) if w > 1.0 && h > 1.0 => (w / h).clamp(0.5, 4.0),
+            _ => 1.44,
+        }
+    }
+
     fn enter_write_words(&mut self) {
         self.cancel();
+        handwriting::warm_async();
         self.writing_active = true;
         self.writing_strokes.clear();
         self.writing_stroke_active.clear();
         self.writing_text.clear();
         self.writing_commit_at = None;
         self.writing_busy = false;
+        self.last_ink_overlay_push = Instant::now();
         {
             let mut s = self.snap.lock().unwrap();
             s.writing_active = true;
@@ -640,7 +954,7 @@ impl Engine {
                 None,
             );
         }
-        self.push_log("Write words mode active (Esc to exit)".into(), true);
+        self.push_log("Write words mode active (Alt+drag to write, Esc to exit)".into(), true);
         self.wake_if_visible();
     }
 
@@ -654,10 +968,7 @@ impl Engine {
         self.writing_commit_at = None;
         self.writing_busy = false;
         input::set_cursor_freeze(false);
-        {
-            let mut s = self.snap.lock().unwrap();
-            s.writing_active = false;
-        }
+        self.snap.lock().unwrap().writing_active = false;
         overlay::hide();
         self.wake_if_visible();
     }
@@ -688,10 +999,7 @@ impl Engine {
                 self.writing_strokes.clear();
                 self.writing_stroke_active.clear();
                 self.writing_commit_at = None;
-                {
-                    let mut s = self.snap.lock().unwrap();
-                    s.writing_text = clean.clone();
-                }
+                self.snap.lock().unwrap().writing_text = clean.clone();
                 if self.cfg.handwriting_copy_clipboard {
                     input::copy_to_clipboard(&clean);
                 }
@@ -700,7 +1008,7 @@ impl Engine {
                 if auto_type {
                     let typed = clean.clone();
                     thread::spawn(move || {
-                        thread::sleep(Duration::from_millis(60));
+                        thread::sleep(Duration::from_millis(115));
                         let _ = win_actions::type_unicode_text(&typed);
                     });
                 }
@@ -725,7 +1033,7 @@ impl Engine {
                 self.writing_commit_at = None;
                 self.push_log(e.clone(), false);
                 if self.cfg.toast_enabled && self.cfg.overlay_enabled {
-                    overlay::show_toast(e, true, self.cfg.overlay_opacity, Duration::from_millis(2400));
+                    overlay::show_toast(e, true, self.cfg.overlay_opacity, Duration::from_millis(2600));
                 }
                 self.exit_write_words();
             }
@@ -733,17 +1041,19 @@ impl Engine {
         self.wake_if_visible();
     }
 
-    fn open_roulette_at_cursor(&mut self) {
-        let prof = self.active_profile().clone();
+    fn open_roulette_custom(
+        &mut self,
+        slots: Vec<RouletteSlot>,
+        title: String,
+        expires: Option<Duration>,
+    ) {
+        if slots.is_empty() {
+            return;
+        }
         let anchor = input::cursor_pos();
-        let slots = prof.roulette_array();
-        self.roulette = Some(RouletteState {
-            origin: Point { x: 0.5, y: 0.5 },
-            anchor,
-            selected: None,
-            slots: slots.clone(),
-            profile_name: prof.name.clone(),
-        });
+        let center = self.centroid();
+        let cnt = self.active_contacts.len();
+        self.roulette = Some(RouletteState::new(center, cnt, anchor, slots.clone(), title.clone()));
         {
             let mut s = self.snap.lock().unwrap();
             s.roulette_active = true;
@@ -754,14 +1064,15 @@ impl Engine {
                 OverlayContent::Roulette {
                     slots,
                     selected: None,
+                    pointer_angle: None,
                     radius: self.cfg.roulette_radius,
                     show_labels: self.cfg.roulette_show_labels,
                     anchor,
-                    profile_name: prof.name,
+                    title,
                 },
                 self.cfg.overlay_opacity,
                 true,
-                Some(Duration::from_millis(2500)),
+                expires,
             );
         }
         self.wake_if_visible();
@@ -774,10 +1085,11 @@ impl Engine {
                     OverlayContent::Roulette {
                         slots: r.slots.clone(),
                         selected: r.selected,
+                        pointer_angle: r.pointer_angle,
                         radius: self.cfg.roulette_radius,
                         show_labels: self.cfg.roulette_show_labels,
                         anchor: r.anchor,
-                        profile_name: r.profile_name.clone(),
+                        title: r.title.clone(),
                     },
                     self.cfg.overlay_opacity,
                     true,
@@ -807,27 +1119,73 @@ impl Engine {
         }
     }
 
+    fn sync_resolve_state(&self, show_badge: bool) {
+        {
+            let mut s = self.snap.lock().unwrap();
+            s.resolve_page = self.resolve_page;
+            s.resolve_project = self.resolve_project.clone();
+            s.resolve_library = self.resolve_library.clone();
+        }
+        if show_badge && self.cfg.profile_toast_enabled && self.cfg.overlay_enabled {
+            overlay::show(
+                OverlayContent::ProfileBadge {
+                    name: format!("Resolve · {}", self.resolve_page.label()),
+                },
+                self.cfg.overlay_opacity,
+                true,
+                Some(Duration::from_millis(950)),
+            );
+        }
+        self.wake_if_visible();
+    }
+
     fn sync_active_profile_ui(&mut self, show_badge: bool) {
-        let (pid, pname) = {
+        let (pid, pname, is_res) = {
             let p = self.active_profile();
-            (p.id.clone(), p.name.clone())
+            (p.id.clone(), p.name.clone(), p.is_resolve())
         };
         let changed = pid != self.active_profile_id;
         self.active_profile_id = pid.clone();
-        input::update_tray_tooltip(&format!("FluxPad — {pname}"));
+        if is_res {
+            let (is_pm, proj) = resolve::parse_resolve_title(&self.active_title);
+            if is_pm {
+                self.resolve_page = ResolvePage::ProjectManager;
+                self.resolve_project = None;
+                self.resolve_library = resolve::discover_resolve_library();
+            } else if let Some(pn) = proj {
+                if self.resolve_page == ResolvePage::ProjectManager {
+                    self.resolve_page = ResolvePage::Edit;
+                }
+                self.resolve_project = Some(pn);
+            }
+        }
+        let tray_label = if is_res {
+            format!("FluxPad — Resolve · {}", self.resolve_page.label())
+        } else {
+            format!("FluxPad — {pname}")
+        };
+        input::update_tray_tooltip(&tray_label);
         {
             let mut s = self.snap.lock().unwrap();
             s.active_profile_id = pid;
             s.active_profile_name = pname.clone();
             s.active_app_exe = self.active_exe.clone();
             s.active_app_title = self.active_title.clone();
+            s.resolve_page = self.resolve_page;
+            s.resolve_project = self.resolve_project.clone();
+            s.resolve_library = self.resolve_library.clone();
         }
         if show_badge && changed && self.cfg.profile_toast_enabled && self.cfg.overlay_enabled {
+            let badge = if is_res {
+                format!("Resolve · {}", self.resolve_page.label())
+            } else {
+                pname
+            };
             overlay::show(
-                OverlayContent::ProfileBadge { name: pname },
+                OverlayContent::ProfileBadge { name: badge },
                 self.cfg.overlay_opacity,
                 true,
-                Some(Duration::from_millis(1150)),
+                Some(Duration::from_millis(1050)),
             );
         }
         self.wake_if_visible();
@@ -893,34 +1251,55 @@ impl Engine {
             }
             EngineCmd::EnterWriteWords => self.enter_write_words(),
             EngineCmd::ExitWriteWords => self.exit_write_words(),
+            EngineCmd::PreviewRoulette { slots, title } => {
+                if slots.is_empty() {
+                    return;
+                }
+                let (mx, my, mw, mh) = input::active_monitor_rect();
+                overlay::show(
+                    OverlayContent::Roulette {
+                        slots,
+                        selected: Some(0),
+                        pointer_angle: Some(-FRAC_PI_2),
+                        radius: self.cfg.roulette_radius,
+                        show_labels: self.cfg.roulette_show_labels,
+                        anchor: (mx + mw / 2, my + mh / 2),
+                        title,
+                    },
+                    self.cfg.overlay_opacity,
+                    true,
+                    Some(Duration::from_millis(2200)),
+                );
+            }
             EngineCmd::PreviewOverlay(kind) => {
-                let prof = self.active_profile().clone();
                 let op = self.cfg.overlay_opacity;
                 match kind {
                     OverlayKind::TopDock => overlay::show(
                         OverlayContent::TopDock {
                             selected: 1,
-                            shortcuts: prof.shortcuts_array(),
+                            shortcuts: self.current_shortcuts(),
                             muted: self.muted,
                         },
                         op,
                         true,
-                        Some(Duration::from_millis(2000)),
+                        Some(Duration::from_millis(1900)),
                     ),
                     OverlayKind::Roulette => {
+                        let (slots, title) = self.current_roulette();
                         let (mx, my, mw, mh) = input::active_monitor_rect();
                         overlay::show(
                             OverlayContent::Roulette {
-                                slots: prof.roulette_array(),
-                                selected: Some(3),
+                                slots,
+                                selected: Some(0),
+                                pointer_angle: Some(-FRAC_PI_2),
                                 radius: self.cfg.roulette_radius,
                                 show_labels: self.cfg.roulette_show_labels,
                                 anchor: (mx + mw / 2, my + mh / 2),
-                                profile_name: prof.name,
+                                title,
                             },
                             op,
                             true,
-                            Some(Duration::from_millis(2400)),
+                            Some(Duration::from_millis(2200)),
                         );
                     }
                     OverlayKind::Brightness => {
@@ -938,7 +1317,7 @@ impl Engine {
                             },
                             op,
                             true,
-                            Some(Duration::from_millis(1800)),
+                            Some(Duration::from_millis(1700)),
                         );
                     }
                     OverlayKind::Volume => {
@@ -956,7 +1335,7 @@ impl Engine {
                             },
                             op,
                             true,
-                            Some(Duration::from_millis(1800)),
+                            Some(Duration::from_millis(1700)),
                         );
                     }
                     OverlayKind::Seek => overlay::show(
@@ -967,7 +1346,7 @@ impl Engine {
                         },
                         op,
                         true,
-                        Some(Duration::from_millis(1600)),
+                        Some(Duration::from_millis(1500)),
                     ),
                     OverlayKind::Handwriting => overlay::show(
                         OverlayContent::Handwriting {
@@ -978,21 +1357,32 @@ impl Engine {
                         },
                         op,
                         true,
-                        Some(Duration::from_millis(2200)),
+                        Some(Duration::from_millis(2000)),
                     ),
                     OverlayKind::ProfileBadge => overlay::show(
-                        OverlayContent::ProfileBadge { name: prof.name },
+                        OverlayContent::ProfileBadge {
+                            name: self.active_profile().name.clone(),
+                        },
                         op,
                         true,
-                        Some(Duration::from_millis(1400)),
+                        Some(Duration::from_millis(1300)),
                     ),
                     OverlayKind::Toast => overlay::show_toast(
                         "FluxPad glass overlay active".into(),
                         false,
                         op,
-                        Duration::from_millis(1800),
+                        Duration::from_millis(1700),
                     ),
                 }
+            }
+            EngineCmd::RefreshResolveLibrary => {
+                self.resolve_library = resolve::discover_resolve_library();
+                self.snap.lock().unwrap().resolve_library = self.resolve_library.clone();
+                self.wake_if_visible();
+            }
+            EngineCmd::SetResolvePage(page) => {
+                self.resolve_page = page;
+                self.sync_resolve_state(true);
             }
             EngineCmd::RestartInput => {
                 input::request_reregister();
@@ -1043,7 +1433,7 @@ impl Engine {
                     out.message,
                     !out.ok,
                     self.cfg.overlay_opacity,
-                    Duration::from_millis(if out.ok { 1350 } else { 2200 }),
+                    Duration::from_millis(if out.ok { 1300 } else { 2200 }),
                 );
             }
         }
@@ -1077,13 +1467,19 @@ impl Engine {
                 self.wake_if_visible();
             }
             RawEvent::ForegroundChanged(info) => {
-                // Keep previous active profile while inspecting FluxPad Settings.
                 if info.exe.eq_ignore_ascii_case("fluxpad.exe") {
                     return;
                 }
+                let changed_app = !self.active_exe.eq_ignore_ascii_case(&info.exe);
                 self.active_exe = info.exe;
                 self.active_title = info.title;
-                self.sync_active_profile_ui(true);
+                self.sync_active_profile_ui(changed_app);
+            }
+            RawEvent::ResolvePageKey(page) => {
+                if page != self.resolve_page {
+                    self.resolve_page = page;
+                    self.sync_resolve_state(true);
+                }
             }
             RawEvent::DevicesChanged(list) => {
                 let first_supported = list.iter().find(|d| d.supported);
@@ -1133,6 +1529,18 @@ impl Engine {
                 if esc && self.writing_active {
                     self.exit_write_words();
                 }
+                if esc {
+                    self.pending_shell_action = None;
+                }
+                if !alt {
+                    if let Some((_, fire_at)) = self.pending_shell_action.as_mut() {
+                        // Physical Alt released! Wait 40ms for Windows to settle, then launch popup cleanly.
+                        let soon = Instant::now() + Duration::from_millis(40);
+                        if soon < *fire_at {
+                            *fire_at = soon;
+                        }
+                    }
+                }
                 if esc || !alt {
                     input::set_cursor_freeze(false);
                     if self.track.is_some()
@@ -1142,7 +1550,7 @@ impl Engine {
                     {
                         self.cancel();
                         self.overlay_showing_gesture = false;
-                        if !self.writing_active {
+                        if !self.writing_active && self.pending_shell_action.is_none() {
                             overlay::hide();
                         }
                     }
@@ -1186,7 +1594,6 @@ impl Engine {
         self.shift = c.shift;
         self.ctrl = c.ctrl;
 
-        // Per-device dynamic auto-calibration.
         let bounds = {
             let entry = self.device_bounds_map.entry(c.device_id).or_insert_with(|| {
                 c.bounds.filter(|b| b.valid()).unwrap_or(DeviceBounds {
@@ -1230,7 +1637,7 @@ impl Engine {
         }
         self.active_device_id = Some(c.device_id);
 
-        // Track active fingers for 2-finger centroid Roulette detection.
+        // Track active fingers for 2-finger centroid + rebase guard!
         self.active_contacts
             .retain(|_, (_, at)| c.time.saturating_duration_since(*at) < Duration::from_millis(160));
         if c.down {
@@ -1238,7 +1645,7 @@ impl Engine {
         } else {
             self.active_contacts.remove(&c.id);
         }
-        let finger_count = self.active_contacts.len().max(if c.down { c.count as usize } else { 0 });
+        let finger_count = self.active_contacts.len();
 
         if c.down {
             if self
@@ -1275,7 +1682,7 @@ impl Engine {
             }
         }
 
-        // Write words interactive capture mode.
+        // Write words interactive capture mode (throttled ~60 Hz redraw for smooth ink).
         if self.writing_active && self.cfg.enabled {
             if c.alt && c.down {
                 input::set_cursor_freeze(true);
@@ -1289,11 +1696,14 @@ impl Engine {
                 {
                     self.writing_stroke_active.push(p);
                 }
-                self.show_handwriting_overlay(0.0);
+                if self.last_ink_overlay_push.elapsed() >= Duration::from_millis(16) {
+                    self.last_ink_overlay_push = Instant::now();
+                    self.show_handwriting_overlay(0.0);
+                }
                 return;
             } else if !c.down && !self.writing_stroke_active.is_empty() {
                 let st = std::mem::take(&mut self.writing_stroke_active);
-                if st.len() >= 2 {
+                if !st.is_empty() {
                     self.writing_strokes.push(st);
                 }
                 if !self.writing_strokes.is_empty() && !self.writing_busy {
@@ -1301,15 +1711,15 @@ impl Engine {
                         Some(Instant::now() + Duration::from_millis(self.cfg.handwriting_commit_ms));
                 }
                 input::set_cursor_freeze(false);
+                self.last_ink_overlay_push = Instant::now();
                 self.show_handwriting_overlay(0.0);
                 return;
             }
         }
 
-        // --- Active 10-slot Liquid Glass Roulette tracking ---
+        // --- Active Dynamic Roulette tracking (anti-jitter rebase + hysteresis + 75ms release lock!) ---
         if self.roulette.is_some() {
             let cur = self.centroid();
-            let r = self.roulette.as_mut().unwrap();
             if !c.alt || !self.cfg.enabled {
                 self.roulette = None;
                 input::set_cursor_freeze(false);
@@ -1319,12 +1729,30 @@ impl Engine {
                 s.roulette_selected = None;
                 return;
             }
-            if self.active_contacts.is_empty() || (!c.down && c.count == 0) {
-                let picked = r.selected.map(|i| r.slots[i].action.clone());
+            if finger_count == 0 || (!c.down && c.count == 0) {
+                let picked = {
+                    let r = self.roulette.as_ref().unwrap();
+                    r.pick_on_release(c.time)
+                        .and_then(|i| r.slots.get(i).map(|sl| sl.action.clone()))
+                };
                 self.roulette = None;
                 self.blocked = false;
                 input::set_cursor_freeze(false);
-                overlay::hide();
+                let is_submenu = matches!(
+                    picked,
+                    Some(
+                        Action::OpenResolvePageSwitcher
+                            | Action::OpenResolveHome
+                            | Action::OpenResolveRecentProjects
+                            | Action::OpenResolveItem { is_folder: true, .. }
+                    )
+                );
+                let is_shell = picked.as_ref().is_some_and(Self::is_shell_popup);
+                if is_shell {
+                    overlay::hide_instant();
+                } else if !is_submenu {
+                    overlay::hide();
+                }
                 {
                     let mut s = self.snap.lock().unwrap();
                     s.roulette_active = false;
@@ -1336,75 +1764,86 @@ impl Engine {
                 self.wake_if_visible();
                 return;
             }
-            let dx = cur.x - r.origin.x;
-            let dy = cur.y - r.origin.y;
-            let dist = dx.hypot(dy);
-            let next_sel = if dist < 0.032 {
-                None
-            } else {
-                // Angle 0 at 12 o'clock (-FRAC_PI_2), clockwise into 10 equal 36° sectors.
-                let mut a = dy.atan2(dx) + std::f32::consts::FRAC_PI_2;
-                if a < 0.0 {
-                    a += std::f32::consts::TAU;
-                }
-                let sector = std::f32::consts::TAU / 10.0;
-                Some((((a + sector * 0.5) / sector).floor() as usize) % 10)
-            };
-            if next_sel != r.selected {
-                r.selected = next_sel;
-                self.snap.lock().unwrap().roulette_selected = next_sel;
+            let (sel_changed, angle_changed) = self
+                .roulette
+                .as_mut()
+                .unwrap()
+                .track_centroid(cur, finger_count, c.time);
+            if sel_changed {
+                let sel = {
+                    let r = self.roulette.as_mut().unwrap();
+                    r.last_pointer_push = c.time;
+                    r.selected
+                };
+                self.snap.lock().unwrap().roulette_selected = sel;
                 self.update_roulette_overlay();
                 self.wake_if_visible();
+            } else if angle_changed {
+                let should_push = {
+                    let r = self.roulette.as_mut().unwrap();
+                    if c.time.saturating_duration_since(r.last_pointer_push) >= Duration::from_millis(8) {
+                        r.last_pointer_push = c.time;
+                        true
+                    } else {
+                        false
+                    }
+                };
+                if should_push {
+                    self.update_roulette_overlay();
+                }
             }
             return;
         }
 
-        // --- Check Roulette Trigger (`Alt + 2 fingers in Centre` OR `Alt + Ctrl + 1 finger`) ---
+        // --- Check Roulette Trigger (`Alt + 2 fingers` anywhere comfortable OR `Alt + Ctrl + 1 finger`) ---
         if self.cfg.enabled && self.cfg.roulette_enabled && c.alt && !c.shift && c.down {
-            let prof = self.active_profile().clone();
             let center = self.centroid();
+            let comfortable_pad = center.x >= 0.08 && center.x <= 0.92 && center.y >= 0.10 && center.y <= 0.90;
             let trigger_two = self.cfg.roulette_trigger == RouletteTrigger::AltTwoFingers
-                && finger_count >= 2
-                && prof.zones.at(center) == Zone::Centre;
+                && (finger_count >= 2 || c.count >= 2)
+                && comfortable_pad;
             let trigger_ctrl =
                 self.cfg.roulette_trigger == RouletteTrigger::AltCtrl && c.ctrl;
             if trigger_two || trigger_ctrl {
                 self.track = None;
                 self.custom_down = false;
-                let anchor = input::cursor_pos();
-                let slots = prof.roulette_array();
-                self.roulette = Some(RouletteState {
-                    origin: center,
-                    anchor,
-                    selected: None,
-                    slots: slots.clone(),
-                    profile_name: prof.name.clone(),
-                });
-                if self.cfg.freeze_cursor_on_alt {
-                    input::set_cursor_freeze(true);
+                let (slots, title) = self.current_roulette();
+                if !slots.is_empty() {
+                    let anchor = input::cursor_pos();
+                    self.roulette = Some(RouletteState::new(
+                        center,
+                        finger_count.max(1),
+                        anchor,
+                        slots.clone(),
+                        title.clone(),
+                    ));
+                    if self.cfg.freeze_cursor_on_alt {
+                        input::set_cursor_freeze(true);
+                    }
+                    {
+                        let mut s = self.snap.lock().unwrap();
+                        s.roulette_active = true;
+                        s.roulette_selected = None;
+                    }
+                    if self.cfg.overlay_enabled {
+                        overlay::show(
+                            OverlayContent::Roulette {
+                                slots,
+                                selected: None,
+                                pointer_angle: None,
+                                radius: self.cfg.roulette_radius,
+                                show_labels: self.cfg.roulette_show_labels,
+                                anchor,
+                                title,
+                            },
+                            self.cfg.overlay_opacity,
+                            true,
+                            None,
+                        );
+                    }
+                    self.wake_if_visible();
+                    return;
                 }
-                {
-                    let mut s = self.snap.lock().unwrap();
-                    s.roulette_active = true;
-                    s.roulette_selected = None;
-                }
-                if self.cfg.overlay_enabled {
-                    overlay::show(
-                        OverlayContent::Roulette {
-                            slots,
-                            selected: None,
-                            radius: self.cfg.roulette_radius,
-                            show_labels: self.cfg.roulette_show_labels,
-                            anchor,
-                            profile_name: prof.name,
-                        },
-                        self.cfg.overlay_opacity,
-                        true,
-                        None,
-                    );
-                }
-                self.wake_if_visible();
-                return;
             }
         }
 
@@ -1436,7 +1875,7 @@ impl Engine {
                     || c.time.saturating_duration_since(t.began)
                         >= Duration::from_millis(self.cfg.dwell_ms);
                 if c.alt && !c.shift && t.zone == Zone::Top && dwelled && self.cfg.enabled {
-                    let act = self.active_profile().shortcuts_array()[t.selected].clone();
+                    let act = self.current_shortcuts()[t.selected].clone();
                     self.dispatch(act);
                 }
                 overlay::hide();
@@ -1510,10 +1949,15 @@ impl Engine {
             return;
         }
 
-        // Normal Alt + single finger per-profile zone interaction.
-        let prof = self.active_profile().clone();
+        // Normal Alt + single finger zone interaction.
+        let prof_zones = self.active_profile().zones;
+        let left_mode = self.active_profile().left_mode;
+        let right_mode = self.active_profile().right_mode;
+        let bottom_mode = self.active_profile().bottom_mode;
+        let top_shortcuts = self.current_shortcuts();
+
         if self.track.is_none() {
-            let zone = prof.zones.at(p);
+            let zone = prof_zones.at(p);
             self.track = Some(Track {
                 id: c.id,
                 zone,
@@ -1548,10 +1992,10 @@ impl Engine {
             .as_secs_f32()
             .clamp(0.001, 0.1);
         let speed = distance(p, t.raw) / dt;
-        let da = 1.0 / (1.0 + 1.0 / (std::f32::consts::TAU * dt));
+        let da = 1.0 / (1.0 + 1.0 / (TAU * dt));
         t.speed += da * (speed - t.speed);
         let cutoff = 1.0 + cfg.smoothing * 14.0 + 1.5 * t.speed;
-        let alpha = 1.0 / (1.0 + 1.0 / (std::f32::consts::TAU * cutoff * dt));
+        let alpha = 1.0 / (1.0 + 1.0 / (TAU * cutoff * dt));
         t.filtered.x += alpha * (p.x - t.filtered.x);
         t.filtered.y += alpha * (p.y - t.filtered.y);
         t.raw = p;
@@ -1583,15 +2027,15 @@ impl Engine {
                 selected_slot = Some(t.selected);
                 overlay_update = Some(OverlayContent::TopDock {
                     selected: t.selected,
-                    shortcuts: prof.shortcuts_array(),
+                    shortcuts: top_shortcuts,
                     muted: self.muted,
                 });
             }
             Zone::Left | Zone::Right => {
                 let mode = if t.zone == Zone::Left {
-                    prof.left_mode
+                    left_mode
                 } else {
-                    prof.right_mode
+                    right_mode
                 };
                 let level = if p.y <= 0.04 {
                     100
@@ -1655,7 +2099,7 @@ impl Engine {
             }
             Zone::Bottom => {
                 let dx = t.filtered.x - t.start.x;
-                match prof.bottom_mode {
+                match bottom_mode {
                     BottomMode::MediaSeek => {
                         if dx.abs() >= cfg.movement {
                             let direction = if dx < 0.0 { -1 } else { 1 };
@@ -1766,18 +2210,26 @@ impl Engine {
     fn tick_timers(&mut self) {
         let now = Instant::now();
 
-        // Check handwriting auto-commit timer.
+        if let Some((act, fire_at)) = self.pending_shell_action.clone() {
+            if now >= fire_at {
+                self.pending_shell_action = None;
+                overlay::hide_instant();
+                let _ = self.fast_tx.try_send(FastJob::Action(act));
+            }
+        }
+
         if let Some(commit_at) = self.writing_commit_at {
             if !self.writing_busy && !self.writing_strokes.is_empty() {
                 if now >= commit_at {
                     self.writing_busy = true;
                     self.writing_commit_at = None;
                     let strokes = self.writing_strokes.clone();
+                    let aspect = self.active_pad_aspect();
                     let tx = self.ev_tx.clone();
                     self.writing_text = "Recognizing…".into();
                     self.show_handwriting_overlay(1.0);
                     thread::spawn(move || {
-                        let res = handwriting::recognize_strokes(&strokes);
+                        let res = handwriting::recognize_strokes(&strokes, aspect);
                         let _ = tx.send(UnifiedEvent::InkResult(res));
                     });
                 } else {
@@ -1792,7 +2244,10 @@ impl Engine {
         if !self.enabled_and_alt() {
             return;
         }
-        let prof = self.active_profile().clone();
+        let left_mode = self.active_profile().left_mode;
+        let right_mode = self.active_profile().right_mode;
+        let bottom_mode = self.active_profile().bottom_mode;
+        let top_shortcuts = self.current_shortcuts();
         let mut to_send: Option<Action> = None;
         let mut to_overlay: Option<OverlayContent> = None;
         let mut active_slot = None;
@@ -1805,15 +2260,15 @@ impl Engine {
                         active_slot = Some(t.selected);
                         to_overlay = Some(OverlayContent::TopDock {
                             selected: t.selected,
-                            shortcuts: prof.shortcuts_array(),
+                            shortcuts: top_shortcuts,
                             muted: self.muted,
                         });
                     }
                     Zone::Left | Zone::Right => {
                         let mode = if t.zone == Zone::Left {
-                            prof.left_mode
+                            left_mode
                         } else {
-                            prof.right_mode
+                            right_mode
                         };
                         if matches!(mode, SideMode::Brightness | SideMode::Volume) {
                             let is_bright = mode == SideMode::Brightness;
@@ -1845,7 +2300,7 @@ impl Engine {
             }
             if let Some(ns) = t.next_seek {
                 if now >= ns {
-                    match prof.bottom_mode {
+                    match bottom_mode {
                         BottomMode::MediaSeek => {
                             let delta = t.seek_dir * self.cfg.seek_repeat;
                             t.seek_total += delta;
@@ -1981,7 +2436,6 @@ impl Engine {
             return;
         }
 
-        // Match active profile gestures first, then Global + legacy gestures.
         let mut candidates: Vec<Template> = self.active_profile().gestures.clone();
         if self.active_profile().id != "global" {
             if let Some(g) = self.cfg.profiles.iter().find(|p| p.id == "global") {
@@ -1990,17 +2444,21 @@ impl Engine {
         }
         candidates.extend(self.cfg.gestures.clone());
 
-        let mut matches: Vec<_> = candidates
+        let mut scored: Vec<_> = candidates
             .iter()
             .map(|g| (match_score(&stroke, &g.points), g))
-            .filter(|(d, g)| *d <= g.tolerance)
             .collect();
-        matches.sort_by(|a, b| a.0.total_cmp(&b.0));
+        scored.sort_by(|a, b| a.0.total_cmp(&b.0));
 
-        if let Some((score, g)) = matches.first() {
+        let diag = scored
+            .first()
+            .map(|(score, g)| (g.name.clone(), *score, g.tolerance, *score <= g.tolerance));
+        self.snap.lock().unwrap().last_gesture_diag = diag.clone();
+
+        if let Some((score, g)) = scored.iter().find(|(d, g)| *d <= g.tolerance) {
             let name = g.name.clone();
             let act = g.action.clone();
-            self.push_log(format!("Gesture \"{name}\" ({score:.2})"), true);
+            self.push_log(format!("Gesture \"{name}\" ({score:.2} ≤ {:.2})", g.tolerance), true);
             if self.cfg.overlay_enabled {
                 overlay::show(
                     OverlayContent::Gesture {
@@ -2017,7 +2475,16 @@ impl Engine {
                 self.dispatch(act);
             }
         } else {
-            self.push_log("No matching custom gesture".into(), false);
+            let msg = if let Some((cname, cscore, ctol, _)) = diag {
+                if cscore.is_finite() {
+                    format!("No match (closest \"{cname}\" {cscore:.2} > {ctol:.2})")
+                } else {
+                    "No matching custom gesture".into()
+                }
+            } else {
+                "No matching custom gesture".into()
+            };
+            self.push_log(msg, false);
             if self.cfg.overlay_enabled {
                 overlay::show(
                     OverlayContent::Gesture {
@@ -2046,5 +2513,55 @@ impl Engine {
         s.roulette_active = false;
         s.roulette_selected = None;
         s.drawing.clear();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn roulette_supports_one_slot_and_hysteresis() {
+        assert_eq!(compute_roulette_selection(0.0, 0.0, 0.005, 1, None), None);
+        assert_eq!(compute_roulette_selection(0.0, -0.05, 0.05, 1, None), Some(0));
+        assert_eq!(compute_roulette_selection(-0.05, 0.05, 0.07, 1, Some(0)), Some(0));
+        // 4-slot wheel: slot 0 at top (-90°), slot 1 at right (0°).
+        // Slightly past 45° boundary stays on slot 0 due to 30% hysteresis!
+        let ang_50 = (50.0f32 - 90.0).to_radians();
+        assert_eq!(
+            compute_roulette_selection(ang_50.cos() * 0.1, ang_50.sin() * 0.1, 0.1, 4, Some(0)),
+            Some(0)
+        );
+        // Well past boundary (70°) switches cleanly to slot 1!
+        let ang_70 = (70.0f32 - 90.0).to_radians();
+        assert_eq!(
+            compute_roulette_selection(ang_70.cos() * 0.1, ang_70.sin() * 0.1, 0.1, 4, Some(0)),
+            Some(1)
+        );
+    }
+
+    #[test]
+    fn roulette_rebase_prevents_lift_jump() {
+        let slots = vec![
+            RouletteSlot::new("A", Action::WriteWords),
+            RouletteSlot::new("B", Action::ToggleMicMute),
+            RouletteSlot::new("C", Action::SnipScreen),
+            RouletteSlot::new("D", Action::ClipboardHistory),
+        ];
+        let t0 = Instant::now();
+        let mut r = RouletteState::new(Point { x: 0.5, y: 0.5 }, 2, (0, 0), slots, "Test".into());
+        // Spin right -> slot 1 ("B")
+        let (sel_ch, ang_ch) = r.track_centroid(Point { x: 0.62, y: 0.5 }, 2, t0);
+        assert!(sel_ch && ang_ch);
+        assert_eq!(r.selected, Some(1));
+        let ang_before = r.pointer_angle;
+        assert!(ang_before.is_some());
+        // One finger lifts -> centroid teleports sharply downward!
+        let (sel_lift, ang_lift) = r.track_centroid(Point { x: 0.62, y: 0.75 }, 1, t0 + Duration::from_millis(80));
+        assert!(!sel_lift && !ang_lift);
+        // Selection AND pointer angle MUST stay locked on "B" (index 1)!
+        assert_eq!(r.selected, Some(1));
+        assert_eq!(r.pointer_angle, ang_before);
+        assert_eq!(r.pick_on_release(t0 + Duration::from_millis(90)), Some(1));
     }
 }

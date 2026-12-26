@@ -16,8 +16,8 @@ use std::{
 };
 
 const PAYLOAD: &[u8] = include_bytes!("../../dist/FluxPad.exe");
-const UNINSTALL_PAYLOAD: &[u8] = include_bytes!("../../dist/FluxPad-Uninstall-2.0.0.exe");
-const VERSION: &str = "2.0.0";
+const UNINSTALL_PAYLOAD: &[u8] = include_bytes!("../../dist/FluxPad-Uninstall-2.2.0.exe");
+const VERSION: &str = "2.2.0";
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 type Handle = isize;

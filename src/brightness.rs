@@ -75,17 +75,22 @@ impl Bridge {
             initial: None,
         };
         let mut line = String::new();
-        bridge
-            .output
-            .read_line(&mut line)
-            .map_err(|e| e.to_string())?;
-        let trimmed = line.trim();
-        if let Some(rest) = trimmed.strip_prefix("READY") {
-            bridge.initial = rest.trim().parse::<i32>().ok().map(|v| v.clamp(0, 100));
-            Ok(bridge)
-        } else {
-            Err(format!("Brightness bridge: {trimmed}"))
+        for _ in 0..5 {
+            line.clear();
+            let n = bridge.output.read_line(&mut line).map_err(|e| e.to_string())?;
+            if n == 0 {
+                break;
+            }
+            let t = line.trim_start_matches('\u{feff}').trim();
+            if !t.is_empty() {
+                if let Some(rest) = t.strip_prefix("READY") {
+                    bridge.initial = rest.trim().parse::<i32>().ok().map(|v| v.clamp(0, 100));
+                    return Ok(bridge);
+                }
+                return Err(format!("Brightness bridge: {t}"));
+            }
         }
+        Err("Brightness bridge exited before ready.".into())
     }
 
     fn request(&mut self, cmd: &str) -> Result<i32, String> {

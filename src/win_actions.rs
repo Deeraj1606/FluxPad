@@ -17,8 +17,8 @@ use windows::{
     Win32::{
         Media::Audio::{
             eCapture, eCommunications, eConsole, eMultimedia, eRender,
-            Endpoints::IAudioEndpointVolume, IMMDeviceEnumerator, MMDeviceEnumerator,
-            DEVICE_STATE_ACTIVE,
+            Endpoints::IAudioEndpointVolume, IAudioSessionControl2, IAudioSessionManager2,
+            IMMDeviceEnumerator, ISimpleAudioVolume, MMDeviceEnumerator, DEVICE_STATE_ACTIVE,
         },
         System::Com::{
             CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_ALL, COINIT_MULTITHREADED,
@@ -81,6 +81,7 @@ struct SystemPowerStatus {
 #[link(name = "user32")]
 extern "system" {
     fn SendInput(n: u32, inputs: *const Input, size: i32) -> u32;
+    fn GetAsyncKeyState(vk: i32) -> i16;
     fn MapVirtualKeyW(code: u32, map_type: u32) -> u32;
     fn GetForegroundWindow() -> isize;
     fn GetWindowTextW(hwnd: isize, buf: *mut u16, max: i32) -> i32;
@@ -269,8 +270,69 @@ fn parse_token_to_vk(tok: &str) -> Option<u16> {
     }
 }
 
-/// Sends a keyboard shortcut combo such as `"Ctrl+B"`, `"Shift+Delete"`, `"Win+Shift+S"`, `"Ctrl+="`, `"Left"`.
-pub fn send_hotkey(combo: &str) -> Result<String, String> {
+/// Releases any physically held modifier keys that conflict with `keep_vks`.
+/// When releasing `Alt`, emits the unassigned MenuMaskKey (`0xE8`) so Windows
+/// does NOT activate the target window's menu bar (`WM_SYSCOMMAND SC_KEYMENU`)
+/// or dismiss `TextInputHost.exe` popups (Clipboard History / Emoji Picker)!
+fn build_modifier_release(keep_vks: &[u16]) -> (Vec<Input>, bool) {
+    let mut out = Vec::new();
+    let wants_alt = keep_vks.iter().any(|&v| matches!(v, 0x12 | 0xA4 | 0xA5));
+    let wants_ctrl = keep_vks.iter().any(|&v| matches!(v, 0x11 | 0xA2 | 0xA3));
+    let wants_shift = keep_vks.iter().any(|&v| matches!(v, 0x10 | 0xA0 | 0xA1));
+    let wants_win = keep_vks.iter().any(|&v| matches!(v, 0x5B | 0x5C));
+
+    let is_down = |vk: u16| unsafe { GetAsyncKeyState(vk as i32) < 0 };
+    let mut released_alt = false;
+
+    if !wants_alt {
+        for vk in [0xA4u16, 0xA5, 0x12] {
+            if is_down(vk) {
+                if !released_alt {
+                    // Mask key down BEFORE releasing Alt prevents menu bar activation.
+                    out.push(key_input(0xE8, false));
+                    out.push(key_input(0xE8, true));
+                    released_alt = true;
+                }
+                out.push(key_input(vk, true));
+            }
+        }
+    }
+    if !wants_ctrl {
+        for vk in [0xA2u16, 0xA3, 0x11] {
+            if is_down(vk) {
+                out.push(key_input(vk, true));
+            }
+        }
+    }
+    if !wants_shift {
+        for vk in [0xA0u16, 0xA1, 0x10] {
+            if is_down(vk) {
+                out.push(key_input(vk, true));
+            }
+        }
+    }
+    if !wants_win {
+        for vk in [0x5Bu16, 0x5C] {
+            if is_down(vk) {
+                out.push(key_input(vk, true));
+            }
+        }
+    }
+    (out, released_alt)
+}
+
+fn send_checked(inputs: &[Input]) -> Result<(), String> {
+    if inputs.is_empty() {
+        return Ok(());
+    }
+    let sent = unsafe { SendInput(inputs.len() as u32, inputs.as_ptr(), size_of::<Input>() as i32) };
+    if sent == 0 {
+        return Err("Keystroke blocked (target window may be running as Administrator).".into());
+    }
+    Ok(())
+}
+
+pub fn parse_hotkey_vks(combo: &str) -> Result<Vec<u16>, String> {
     let trimmed = combo.trim();
     if trimmed.is_empty() {
         return Err("Empty hotkey combo.".into());
@@ -296,7 +358,6 @@ pub fn send_hotkey(combo: &str) -> Result<String, String> {
     if !cur.trim().is_empty() {
         parts.push(cur.trim().to_string());
     }
-
     let mut vks = Vec::with_capacity(parts.len());
     for p in &parts {
         let vk = parse_token_to_vk(p).ok_or_else(|| format!("Unknown key \"{p}\""))?;
@@ -305,32 +366,59 @@ pub fn send_hotkey(combo: &str) -> Result<String, String> {
     if vks.is_empty() {
         return Err("No valid keys in combo.".into());
     }
+    Ok(vks)
+}
 
-    let mut inputs = Vec::with_capacity(vks.len() * 2 + 2);
-    // Briefly release Alt if user is still holding physical Alt so macros like Ctrl+B or Shift+6
-    // are received cleanly by DaVinci Resolve / Premiere Pro / VS Code without Alt+Ctrl+B!
-    let alt_was_down = crate::input::held(0x12);
-    if alt_was_down && !vks.contains(&0x12) && !vks.contains(&0xA5) {
-        inputs.push(key_input(0x12, true));
+/// Sends a keyboard shortcut combo such as `"Ctrl+B"`, `"Win+V"`, `"Win+."`, `"Win+Shift+S"`.
+/// Uses MenuMaskKey (`0xE8`), releases all conflicting L/R modifiers, and steps `Win+*`
+/// chords with small waits so Windows 10/11 `TextInputHost.exe` popups open reliably and stay open.
+pub fn send_hotkey(combo: &str) -> Result<String, String> {
+    let trimmed = combo.trim();
+    let vks = parse_hotkey_vks(trimmed)?;
+    let (rel, released_alt) = build_modifier_release(&vks);
+    let has_win = vks.iter().any(|&v| matches!(v, 0x5B | 0x5C));
+
+    if !rel.is_empty() {
+        send_checked(&rel)?;
+        std::thread::sleep(std::time::Duration::from_millis(if released_alt { 22 } else { 10 }));
     }
-    for &vk in &vks {
-        inputs.push(key_input(vk, false));
-    }
-    for &vk in vks.iter().rev() {
-        inputs.push(key_input(vk, true));
-    }
-    // Restore Alt if user is physically holding it? No — avoids phantom menu bar activation;
-    // the gesture already completed on release.
-    unsafe {
-        SendInput(inputs.len() as u32, inputs.as_ptr(), size_of::<Input>() as i32);
+
+    if has_win && vks.len() >= 2 {
+        let (mods, main_key) = vks.split_at(vks.len() - 1);
+        for &m in mods {
+            send_checked(&[key_input(m, false)])?;
+            std::thread::sleep(std::time::Duration::from_millis(14));
+        }
+        send_checked(&[key_input(main_key[0], false)])?;
+        std::thread::sleep(std::time::Duration::from_millis(24));
+        send_checked(&[key_input(main_key[0], true)])?;
+        std::thread::sleep(std::time::Duration::from_millis(16));
+        for &m in mods.iter().rev() {
+            send_checked(&[key_input(m, true)])?;
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    } else {
+        let mut inputs = Vec::with_capacity(vks.len() * 2);
+        for &vk in &vks {
+            inputs.push(key_input(vk, false));
+        }
+        for &vk in vks.iter().rev() {
+            inputs.push(key_input(vk, true));
+        }
+        send_checked(&inputs)?;
     }
     Ok(format!("Sent {trimmed}"))
 }
 
-/// Sends arbitrary Unicode text straight into the focused application.
+/// Sends arbitrary Unicode text straight into the focused application (supports emojis & UTF-16).
 pub fn type_unicode_text(text: &str) -> Result<String, String> {
     if text.is_empty() {
         return Ok("Nothing to type".into());
+    }
+    let (rel, released_alt) = build_modifier_release(&[]);
+    if !rel.is_empty() {
+        let _ = send_checked(&rel);
+        std::thread::sleep(std::time::Duration::from_millis(if released_alt { 20 } else { 8 }));
     }
     let units: Vec<u16> = text.encode_utf16().collect();
     let mut inputs = Vec::with_capacity(units.len() * 2);
@@ -368,10 +456,11 @@ pub fn type_unicode_text(text: &str) -> Result<String, String> {
             },
         });
     }
-    if !inputs.is_empty() {
-        unsafe {
-            SendInput(inputs.len() as u32, inputs.as_ptr(), size_of::<Input>() as i32);
+    for (idx, chunk) in inputs.chunks(64).enumerate() {
+        if idx > 0 {
+            std::thread::sleep(std::time::Duration::from_millis(3));
         }
+        send_checked(chunk)?;
     }
     Ok(format!("Typed \"{}\"", text.chars().take(28).collect::<String>()))
 }
@@ -416,6 +505,88 @@ pub fn scroll_wheel(notches: i32, horizontal: bool, hold_ctrl: bool) -> Result<S
     } else {
         "Zoomed".into()
     })
+}
+
+/// Toggles mute on the active foreground application's CoreAudio session
+/// (works natively in Chrome, Edge, Brave, Firefox, VLC, Spotify, Discord, etc. with zero extensions!).
+pub fn toggle_active_app_mute() -> Result<String, String> {
+    let hwnd = unsafe { GetForegroundWindow() };
+    if hwnd == 0 {
+        return Err("No active window.".into());
+    }
+    let mut pid = 0u32;
+    unsafe {
+        GetWindowThreadProcessId(hwnd, &mut pid);
+    }
+    if pid == 0 {
+        return Err("Could not detect active app process.".into());
+    }
+    let fg = foreground_info_for_hwnd(hwnd);
+    let label = if fg.exe.is_empty() {
+        "Active app".into()
+    } else {
+        fg.exe.trim_end_matches(".exe").to_string()
+    };
+
+    unsafe {
+        let hr = CoInitializeEx(None, COINIT_MULTITHREADED);
+        let uninit = hr.0 == 0 || hr.0 == 1;
+        let res = (|| -> Result<String, String> {
+            let en: IMMDeviceEnumerator =
+                CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL).map_err(|e| e.to_string())?;
+            let dev = en
+                .GetDefaultAudioEndpoint(eRender, eMultimedia)
+                .map_err(|e| e.to_string())?;
+            let mgr: IAudioSessionManager2 = dev.Activate(CLSCTX_ALL, None).map_err(|e| e.to_string())?;
+            let list = mgr.GetSessionEnumerator().map_err(|e| e.to_string())?;
+            let count = list.GetCount().map_err(|e| e.to_string())?;
+            let mut toggled = 0usize;
+            let mut now_muted = false;
+            for i in 0..count {
+                let Ok(ctl) = list.GetSession(i) else { continue };
+                let Ok(ctl2) = ctl.cast::<IAudioSessionControl2>() else { continue };
+                let Ok(spid) = ctl2.GetProcessId() else { continue };
+                // Match foreground PID, OR match same executable name (crucial for multi-process Chrome/Edge/Brave!)
+                let mut matched = spid == pid;
+                if !matched && !fg.exe.is_empty() && spid != 0 {
+                    let hp = OpenProcess(0x1000, 0, spid);
+                    if hp != 0 {
+                        let mut pbuf = [0u16; 260];
+                        let mut sz = pbuf.len() as u32;
+                        if QueryFullProcessImageNameW(hp, 0, pbuf.as_mut_ptr(), &mut sz) != 0 && sz > 0 {
+                            let full = String::from_utf16_lossy(&pbuf[..sz as usize]);
+                            if let Some(fname) = std::path::Path::new(&full).file_name().and_then(|s| s.to_str()) {
+                                if fname.eq_ignore_ascii_case(&fg.exe) {
+                                    matched = true;
+                                }
+                            }
+                        }
+                        CloseHandle(hp);
+                    }
+                }
+                if matched {
+                    if let Ok(sv) = ctl.cast::<ISimpleAudioVolume>() {
+                        if toggled == 0 {
+                            now_muted = !sv.GetMute().map(|b| b.as_bool()).unwrap_or(false);
+                        }
+                        let _ = sv.SetMute(now_muted, &GUID::zeroed());
+                        toggled += 1;
+                    }
+                }
+            }
+            if toggled == 0 {
+                Err(format!("{label} has no active audio stream."))
+            } else if now_muted {
+                Ok(format!("Muted {label}"))
+            } else {
+                Ok(format!("Unmuted {label}"))
+            }
+        })();
+        if uninit {
+            CoUninitialize();
+        }
+        res
+    }
 }
 
 pub fn toggle_mic_mute() -> Result<(bool, String), String> {
@@ -711,5 +882,24 @@ pub fn toggle_windows_dark_mode() -> Result<String, String> {
         } else {
             "Switched to Dark Mode".into()
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_combo_vks_for_shell_and_app_shortcuts() {
+        assert_eq!(parse_hotkey_vks("Win+V").unwrap(), vec![0x5B, 0x56]);
+        assert_eq!(parse_hotkey_vks("Win+.").unwrap(), vec![0x5B, 0xBE]);
+        assert_eq!(parse_hotkey_vks("Win+Shift+S").unwrap(), vec![0x5B, 0x10, 0x53]);
+        assert_eq!(parse_hotkey_vks("Ctrl+Shift+T").unwrap(), vec![0x11, 0x10, 0x54]);
+        assert_eq!(parse_hotkey_vks("Ctrl+B").unwrap(), vec![0x11, 0x42]);
+        assert_eq!(parse_hotkey_vks("Alt+S").unwrap(), vec![0x12, 0x53]);
+        assert_eq!(parse_hotkey_vks("Ctrl+=").unwrap(), vec![0x11, 0xBB]);
+        assert_eq!(parse_hotkey_vks("Ctrl++").unwrap(), vec![0x11, 0xBB]);
+        assert!(is_extended_vk(0x5B));
+        assert!(!is_extended_vk(0xBE));
     }
 }

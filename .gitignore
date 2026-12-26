@@ -2,6 +2,7 @@
 /installer/target
 /uninstaller/target
 /dist/*.exe
+/dist/*.zip
 *.pdb
 *.tmp
 *.log

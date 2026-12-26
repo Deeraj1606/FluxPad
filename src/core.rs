@@ -1,5 +1,6 @@
+use crate::resolve::{default_resolve_pages, page_key, ResolvePage, ResolvePageConfig};
 use serde::{Deserialize, Serialize};
-use std::path::PathBuf;
+use std::{collections::HashMap, path::PathBuf};
 
 #[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq)]
 pub struct Point {
@@ -112,6 +113,7 @@ pub enum Action {
     TypeText { text: String, name: String },
     OpenUrl { url: String, name: String },
     ToggleMicMute,
+    MuteActiveApp,
     SwitchAudioOutput,
     VirtualDesktop(i32),
     ZoomStep(i32),
@@ -120,6 +122,15 @@ pub enum Action {
     PasteSignature { name: String, auto_paste: bool },
     WriteWords,
     OpenRoulette,
+    SwitchResolvePage(ResolvePage),
+    OpenResolvePageSwitcher,
+    OpenResolveHome,
+    OpenResolveRecentProjects,
+    OpenResolveItem {
+        name: String,
+        folder: String,
+        is_folder: bool,
+    },
     LockPc,
     ShowDesktop,
     TaskView,
@@ -197,6 +208,7 @@ impl Action {
                 }
             }
             Action::ToggleMicMute => "Mic mute".into(),
+            Action::MuteActiveApp => "Mute tab".into(),
             Action::SwitchAudioOutput => "Audio out".into(),
             Action::VirtualDesktop(d) if *d < 0 => "Prev desktop".into(),
             Action::VirtualDesktop(_) => "Next desktop".into(),
@@ -220,6 +232,11 @@ impl Action {
             }
             Action::WriteWords => "Write words".into(),
             Action::OpenRoulette => "Roulette".into(),
+            Action::SwitchResolvePage(p) => p.label().into(),
+            Action::OpenResolvePageSwitcher => "Pages".into(),
+            Action::OpenResolveHome => "Folders".into(),
+            Action::OpenResolveRecentProjects => "Recent".into(),
+            Action::OpenResolveItem { name, .. } => name.clone(),
             Action::LockPc => "Lock PC".into(),
             Action::ShowDesktop => "Desktop".into(),
             Action::TaskView => "Task View".into(),
@@ -255,6 +272,7 @@ pub struct RouletteSlot {
     pub label: String,
     pub action: Action,
     pub accent: Option<[u8; 3]>,
+    pub icon: Option<String>,
 }
 
 impl Default for RouletteSlot {
@@ -263,6 +281,7 @@ impl Default for RouletteSlot {
             label: String::new(),
             action: Action::None,
             accent: None,
+            icon: None,
         }
     }
 }
@@ -273,6 +292,7 @@ impl RouletteSlot {
             label: label.into(),
             action,
             accent: None,
+            icon: None,
         }
     }
 
@@ -357,6 +377,7 @@ pub struct AppProfile {
     pub right_mode: SideMode,
     pub bottom_mode: BottomMode,
     pub gestures: Vec<Template>,
+    pub resolve_pages: HashMap<String, ResolvePageConfig>,
 }
 
 impl Default for AppProfile {
@@ -379,14 +400,33 @@ impl AppProfile {
             self.shortcuts.push(Action::None);
         }
         self.shortcuts.truncate(4);
-        while self.roulette.len() < 10 {
-            self.roulette.push(RouletteSlot::default());
+        // Dynamic Roulette: allow 1..=12 slots (NO forced 10!)
+        if self.roulette.is_empty() {
+            self.roulette.push(RouletteSlot::new("Write words", Action::WriteWords));
         }
-        self.roulette.truncate(10);
+        if self.roulette.len() > 12 {
+            self.roulette.truncate(12);
+        }
+        if self.id == "davinci-resolve" {
+            if self.resolve_pages.is_empty() {
+                self.resolve_pages = default_resolve_pages();
+            }
+            for page in ResolvePage::ALL {
+                let k = page_key(page).to_string();
+                self.resolve_pages
+                    .entry(k)
+                    .or_insert_with(|| ResolvePageConfig::for_page(page))
+                    .sanitize(page);
+            }
+        }
     }
 
     pub fn is_global(&self) -> bool {
         self.id == "global" || self.exe_patterns.is_empty()
+    }
+
+    pub fn is_resolve(&self) -> bool {
+        self.id == "davinci-resolve"
     }
 
     pub fn matches_exe(&self, exe: &str) -> bool {
@@ -399,20 +439,25 @@ impl AppProfile {
             .any(|p| !p.trim().is_empty() && low.contains(&p.trim().to_ascii_lowercase()))
     }
 
-    pub fn shortcuts_array(&self) -> [Action; 4] {
-        [
-            self.shortcuts.first().cloned().unwrap_or(Action::None),
-            self.shortcuts.get(1).cloned().unwrap_or(Action::None),
-            self.shortcuts.get(2).cloned().unwrap_or(Action::None),
-            self.shortcuts.get(3).cloned().unwrap_or(Action::None),
-        ]
+    pub fn roulette_for_resolve_page(&self, page: ResolvePage) -> Vec<RouletteSlot> {
+        if let Some(cfg) = self.resolve_pages.get(page_key(page)) {
+            if !cfg.roulette.is_empty() {
+                return cfg.roulette.clone();
+            }
+        }
+        page.default_roulette()
     }
 
-    pub fn roulette_array(&self) -> [RouletteSlot; 10] {
-        std::array::from_fn(|i| self.roulette.get(i).cloned().unwrap_or_default())
+    pub fn resolve_page_mut(&mut self, page: ResolvePage) -> &mut ResolvePageConfig {
+        let k = page_key(page).to_string();
+        self.resolve_pages
+            .entry(k)
+            .or_insert_with(|| ResolvePageConfig::for_page(page))
     }
 
-    pub fn global_default() -> Self {
+    /// Global Top Dock (Alt + 1 finger on Top) — locked across every application!
+    /// Always defaults to: Screenshot, Mute, Play/Pause, Open Antigravity.
+    pub fn default_top_dock() -> Vec<Action> {
         let mut launch = Action::Launch {
             program: String::new(),
             args: vec![],
@@ -426,29 +471,34 @@ impl AppProfile {
                 };
             }
         }
+        vec![
+            Action::Screenshot,
+            Action::ToggleMute,
+            Action::TogglePlayback,
+            launch,
+        ]
+    }
+
+    pub fn global_default() -> Self {
         Self {
             id: "global".into(),
             name: "Global (Default)".into(),
             exe_patterns: vec![],
             enabled: true,
             zones: Zones::default(),
-            shortcuts: vec![launch, Action::Pause, Action::ToggleMute, Action::Screenshot],
+            shortcuts: Self::default_top_dock(),
+            // Lean, genuinely useful default wheel (4 slots — add/remove 1..=12 anytime!)
             roulette: vec![
                 RouletteSlot::new("Write words", Action::WriteWords),
                 RouletteSlot::new("Mic mute", Action::ToggleMicMute),
-                RouletteSlot::new("Audio out", Action::SwitchAudioOutput),
                 RouletteSlot::new("Snip", Action::SnipScreen),
                 RouletteSlot::new("Clipboard", Action::ClipboardHistory),
-                RouletteSlot::new("Emoji", Action::EmojiPicker),
-                RouletteSlot::new("Dark mode", Action::ToggleDarkMode),
-                RouletteSlot::new("Task View", Action::TaskView),
-                RouletteSlot::new("Desktop", Action::ShowDesktop),
-                RouletteSlot::new("Lock PC", Action::LockPc),
             ],
             left_mode: SideMode::Brightness,
             right_mode: SideMode::Volume,
             bottom_mode: BottomMode::MediaSeek,
             gestures: vec![],
+            resolve_pages: HashMap::new(),
         }
     }
 
@@ -459,28 +509,13 @@ impl AppProfile {
             exe_patterns: vec!["resolve.exe".into()],
             enabled: true,
             zones: Zones::default(),
-            shortcuts: vec![
-                hk("Blade", "Ctrl+B"),
-                hk("Undo", "Ctrl+Z"),
-                hk("Marker", "M"),
-                hk("Fit", "Shift+Z"),
-            ],
-            roulette: vec![
-                RouletteSlot::new("Cut", hk("Cut page", "Shift+3")),
-                RouletteSlot::new("Edit", hk("Edit page", "Shift+4")),
-                RouletteSlot::new("Fusion", hk("Fusion page", "Shift+5")),
-                RouletteSlot::new("Color", hk("Color page", "Shift+6")),
-                RouletteSlot::new("Fairlight", hk("Fairlight page", "Shift+7")),
-                RouletteSlot::new("Deliver", hk("Deliver page", "Shift+8")),
-                RouletteSlot::new("Split", hk("Split clip", "Ctrl+B")),
-                RouletteSlot::new("Ripple del", hk("Ripple delete", "Shift+Delete")),
-                RouletteSlot::new("Mark in", hk("Mark in", "I")),
-                RouletteSlot::new("Mark out", hk("Mark out", "O")),
-            ],
+            shortcuts: ResolvePage::Edit.default_shortcuts().to_vec(),
+            roulette: ResolvePage::Edit.default_roulette(),
             left_mode: SideMode::TimelineZoom,
             right_mode: SideMode::Volume,
             bottom_mode: BottomMode::FrameStep,
             gestures: vec![],
+            resolve_pages: default_resolve_pages(),
         }
     }
 
@@ -502,17 +537,14 @@ impl AppProfile {
                 RouletteSlot::new("Ripple del", hk("Ripple delete", "Shift+Delete")),
                 RouletteSlot::new("Mark in", hk("Mark in", "I")),
                 RouletteSlot::new("Mark out", hk("Mark out", "O")),
-                RouletteSlot::new("Cut", hk("Cut", "Ctrl+X")),
-                RouletteSlot::new("Play / Pause", hk("Play / Pause", "Space")),
-                RouletteSlot::new("Marker", hk("Add marker", "M")),
-                RouletteSlot::new("Zoom fit", hk("Fit sequence", "\\")),
+                RouletteSlot::new("Play", hk("Play / Pause", "Space")),
                 RouletteSlot::new("Export", hk("Export media", "Ctrl+M")),
-                RouletteSlot::new("Save", hk("Save project", "Ctrl+S")),
             ],
             left_mode: SideMode::TimelineZoom,
             right_mode: SideMode::Volume,
             bottom_mode: BottomMode::FrameStep,
             gestures: vec![],
+            resolve_pages: HashMap::new(),
         }
     }
 
@@ -531,20 +563,16 @@ impl AppProfile {
             ],
             roulette: vec![
                 RouletteSlot::new("Quick open", hk("Quick open", "Ctrl+P")),
-                RouletteSlot::new("Split", hk("Split editor", "Ctrl+\\")),
+                RouletteSlot::new("Palette", hk("Command palette", "Ctrl+Shift+P")),
+                RouletteSlot::new("Terminal", hk("Toggle terminal", "Ctrl+`")),
                 RouletteSlot::new("Format", hk("Format file", "Shift+Alt+F")),
-                RouletteSlot::new("Comment", hk("Toggle comment", "Ctrl+/")),
-                RouletteSlot::new("Definition", hk("Go to def", "F12")),
-                RouletteSlot::new("Rename", hk("Rename symbol", "F2")),
-                RouletteSlot::new("Problems", hk("Problems", "Ctrl+Shift+M")),
-                RouletteSlot::new("Explorer", hk("Explorer", "Ctrl+Shift+E")),
-                RouletteSlot::new("Run", hk("Start debug", "F5")),
-                RouletteSlot::new("Save", hk("Save file", "Ctrl+S")),
+                RouletteSlot::new("Search", hk("Find in files", "Ctrl+Shift+F")),
             ],
             left_mode: SideMode::Brightness,
             right_mode: SideMode::Volume,
             bottom_mode: BottomMode::HorizontalScroll,
             gestures: vec![],
+            resolve_pages: HashMap::new(),
         }
     }
 
@@ -563,27 +591,24 @@ impl AppProfile {
             enabled: true,
             zones: Zones::default(),
             shortcuts: vec![
-                hk("New tab", "Ctrl+T"),
                 hk("Reopen", "Ctrl+Shift+T"),
+                Action::MuteActiveApp,
                 hk("Find", "Ctrl+F"),
                 hk("Bookmark", "Ctrl+D"),
             ],
+            // Practical browser essentials — NO prev/next tab clutter!
             roulette: vec![
-                RouletteSlot::new("Prev tab", hk("Previous tab", "Ctrl+Shift+Tab")),
-                RouletteSlot::new("Next tab", hk("Next tab", "Ctrl+Tab")),
-                RouletteSlot::new("Close tab", hk("Close tab", "Ctrl+W")),
-                RouletteSlot::new("Reload", hk("Reload page", "Ctrl+R")),
-                RouletteSlot::new("Back", hk("Go back", "Alt+Left")),
-                RouletteSlot::new("Forward", hk("Go forward", "Alt+Right")),
+                RouletteSlot::new("Reopen tab", hk("Reopen closed tab", "Ctrl+Shift+T")),
+                RouletteSlot::new("Mute tab", Action::MuteActiveApp),
                 RouletteSlot::new("Downloads", hk("Downloads", "Ctrl+J")),
                 RouletteSlot::new("History", hk("History", "Ctrl+H")),
-                RouletteSlot::new("Zoom in", hk("Zoom in", "Ctrl+=")),
-                RouletteSlot::new("Reset zoom", hk("Reset zoom", "Ctrl+0")),
+                RouletteSlot::new("Bookmark", hk("Bookmark page", "Ctrl+D")),
             ],
             left_mode: SideMode::Brightness,
             right_mode: SideMode::Volume,
             bottom_mode: BottomMode::MediaSeek,
             gestures: vec![],
+            resolve_pages: HashMap::new(),
         }
     }
 
@@ -937,6 +962,7 @@ pub struct Config {
     pub handwriting_auto_type: bool,
     pub handwriting_copy_clipboard: bool,
     pub active_flags: Vec<String>,
+    pub schema_version: u32,
 }
 
 impl Default for Config {
@@ -972,17 +998,18 @@ impl Default for Config {
             snippets: TextSnippet::starters(),
             roulette_enabled: true,
             roulette_trigger: RouletteTrigger::AltTwoFingers,
-            roulette_radius: 138.0,
+            roulette_radius: 126.0,
             roulette_show_labels: true,
             freeze_cursor_on_alt: false,
             accent_theme: AccentTheme::Ocean,
             glass_style: GlassStyle::Regular,
             ui_density: UiDensity::Comfortable,
             font_scale: 1.0,
-            handwriting_commit_ms: 1100,
+            handwriting_commit_ms: 1800,
             handwriting_auto_type: true,
             handwriting_copy_clipboard: true,
             active_flags: vec![],
+            schema_version: 3,
         }
     }
 }
@@ -1037,10 +1064,10 @@ impl Config {
         for p in &mut self.profiles {
             p.sanitize();
         }
-        // Keep legacy mirrors in sync with Global profile.
-        if let Some(g) = self.profiles.iter().find(|p| p.id == "global") {
+        // Keep Global Top Dock (`self.shortcuts`) strictly authoritative across all apps!
+        if let Some(g) = self.profiles.iter_mut().find(|p| p.id == "global") {
             self.zones = g.zones;
-            self.shortcuts = g.shortcuts.clone();
+            g.shortcuts = self.shortcuts.clone();
         }
     }
 
@@ -1135,8 +1162,9 @@ pub fn export_pack(cfg: &Config) -> Result<String, String> {
 }
 
 pub fn import_pack(raw: &str, cfg: &mut Config) -> Result<(usize, usize), String> {
+    let clean = raw.trim_start_matches('\u{feff}');
     let pack: FluxPadPack =
-        serde_json::from_str(raw).map_err(|e| format!("Invalid .fluxpad file: {e}"))?;
+        serde_json::from_str(clean).map_err(|e| format!("Invalid .fluxpad file: {e}"))?;
     let mut prof_count = 0usize;
     for mut p in pack.profiles {
         p.sanitize();
@@ -1191,8 +1219,28 @@ pub fn screenshots_dir() -> Result<PathBuf, String> {
 pub fn load_config() -> Config {
     let primary = settings_path();
     if let Ok(raw) = std::fs::read_to_string(&primary) {
-        if let Ok(mut cfg) = serde_json::from_str::<Config>(&raw) {
+        let clean = raw.trim_start_matches('\u{feff}');
+        if let Ok(mut cfg) = serde_json::from_str::<Config>(clean) {
             let had_profiles = !cfg.profiles.is_empty();
+            // Upgrade bloated v2.0.0 10-slot defaults cleanly to lean v2.1 / schema v3 presets
+            // (preserving any custom user profiles and custom gestures!).
+            if cfg.schema_version < 3 {
+                let custom_profiles: Vec<AppProfile> = cfg
+                    .profiles
+                    .into_iter()
+                    .filter(|p| {
+                        !matches!(
+                            p.id.as_str(),
+                            "global" | "davinci-resolve" | "premiere-pro" | "vscode" | "browser"
+                        )
+                    })
+                    .collect();
+                let mut rebuilt = AppProfile::builtins();
+                rebuilt.extend(custom_profiles);
+                cfg.profiles = rebuilt;
+                cfg.roulette_radius = 126.0;
+                cfg.schema_version = 3;
+            }
             cfg.sanitize();
             // Upgrade v1.x settings cleanly: preserve user's custom top dock & zones inside Global!
             if !had_profiles {
@@ -1233,7 +1281,11 @@ pub fn save_config(c: &Config) -> Result<(), String> {
     let tmp = p.with_extension("tmp");
     let json = serde_json::to_string_pretty(c).map_err(|e| e.to_string())?;
     std::fs::write(&tmp, json).map_err(|e| e.to_string())?;
-    std::fs::rename(&tmp, &p).map_err(|e| e.to_string())
+    if std::fs::rename(&tmp, &p).is_err() {
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        std::fs::rename(&tmp, &p).map_err(|e| e.to_string())?;
+    }
+    Ok(())
 }
 
 pub fn distance(a: Point, b: Point) -> f32 {
@@ -1449,11 +1501,27 @@ mod tests {
     }
 
     #[test]
+    fn global_top_dock_defaults_and_icon_mapping() {
+        let dock = AppProfile::default_top_dock();
+        assert_eq!(dock.len(), 4);
+        assert_eq!(dock[0], Action::Screenshot);
+        assert_eq!(dock[1], Action::ToggleMute);
+        assert_eq!(dock[2], Action::TogglePlayback);
+        assert!(matches!(dock[3], Action::Launch { .. }));
+        assert_eq!(crate::icons::IconId::for_action(&dock[0], false), crate::icons::IconId::Camera);
+        assert_eq!(crate::icons::IconId::for_action(&dock[1], false), crate::icons::IconId::VolumeOn);
+        assert_eq!(crate::icons::IconId::for_action(&dock[1], true), crate::icons::IconId::VolumeOff);
+        assert_eq!(crate::icons::IconId::for_action(&dock[2], false), crate::icons::IconId::PlayPause);
+    }
+
+    #[test]
     fn profile_and_pack_roundtrip() {
         let cfg = Config::default();
-        assert_eq!(cfg.match_profile("Resolve.exe").roulette.len(), 10);
-        assert_eq!(cfg.match_profile("Code.exe").name, "VS Code");
-        assert_eq!(cfg.match_profile("chrome.exe").name, "Web Browser");
+        assert_eq!(cfg.match_profile("Resolve.exe").resolve_pages.len(), 8);
+        assert_eq!(cfg.match_profile("Code.exe").roulette.len(), 5);
+        assert_eq!(cfg.match_profile("chrome.exe").roulette.len(), 5);
+        assert_eq!(cfg.match_profile("unknown.exe").roulette.len(), 4);
+        assert!(cfg.match_profile("chrome.exe").roulette.iter().all(|s| !s.label.to_lowercase().contains("next tab")));
         let pack = export_pack(&cfg).unwrap();
         let mut dst = Config::default();
         let (pc, wc) = import_pack(&pack, &mut dst).unwrap();

@@ -15,7 +15,7 @@ use std::{
     sync::atomic::{AtomicBool, AtomicIsize, Ordering},
 };
 
-const VERSION: &str = "2.0.0";
+const VERSION: &str = "2.2.0";
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 type Handle = isize;

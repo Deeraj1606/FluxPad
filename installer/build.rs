@@ -20,7 +20,7 @@ fn main() {
     println!("cargo:rerun-if-changed=../assets/fluxpad.ico");
     println!("cargo:rerun-if-changed=../assets/fluxpad.manifest");
     println!("cargo:rerun-if-changed=../dist/FluxPad.exe");
-    println!("cargo:rerun-if-changed=../dist/FluxPad-Uninstall-1.1.0.exe");
+    println!("cargo:rerun-if-changed=../dist/FluxPad-Uninstall-2.2.0.exe");
 
     let out_dir = PathBuf::from(std::env::var("OUT_DIR").unwrap());
     let rc_file = PathBuf::from("fluxpad-setup.rc");

@@ -8,6 +8,7 @@
 
 use crate::{
     core::{Action, GlassStyle, Point, RouletteSlot},
+    icons::{self, IconDraw, IconId},
     win_theme::{self, SystemPrefs},
 };
 use std::{
@@ -28,12 +29,13 @@ pub enum OverlayContent {
         muted: Option<bool>,
     },
     Roulette {
-        slots: [RouletteSlot; 10],
+        slots: Vec<RouletteSlot>,
         selected: Option<usize>,
+        pointer_angle: Option<f32>,
         radius: f32,
         show_labels: bool,
         anchor: (i32, i32),
-        profile_name: String,
+        title: String,
     },
     Level {
         brightness: bool,
@@ -102,6 +104,7 @@ struct OverlayRequest {
 struct Shared {
     req: OverlayRequest,
     toast: Option<ToastRequest>,
+    instant_hide: bool,
 }
 
 static STATE: OnceLock<Arc<(Mutex<Shared>, Condvar)>> = OnceLock::new();
@@ -119,6 +122,7 @@ fn state() -> &'static Arc<(Mutex<Shared>, Condvar)> {
                     style: OverlayStyleConfig::default(),
                 },
                 toast: None,
+                instant_hide: false,
             }),
             Condvar::new(),
         ));
@@ -184,6 +188,20 @@ pub fn hide() {
         guard.req.seq = guard.req.seq.wrapping_add(1);
         pair.1.notify_all();
     }
+}
+
+/// Immediately hides both the main overlay and any active toast with zero fade-out.
+/// Used before Windows Shell popups (Clipboard History, Emoji Picker, Snip, Task View)
+/// so layered-window hide events never race with or dismiss `TextInputHost.exe`.
+pub fn hide_instant() {
+    let pair = state();
+    let mut guard = pair.0.lock().unwrap();
+    guard.req.content = OverlayContent::Hidden;
+    guard.req.expires_at = None;
+    guard.req.seq = guard.req.seq.wrapping_add(1);
+    guard.toast = None;
+    guard.instant_hide = true;
+    pair.1.notify_all();
 }
 
 // ---------- Spring Physics ----------
@@ -1227,188 +1245,48 @@ impl Canvas {
         }
     }
 
-    fn draw_icon(&mut self, cx: f32, cy: f32, sz: f32, a: &Action, muted: bool, c: Color) {
-        let sw = (sz * 0.105).max(1.6);
-        let q = |x: f32, y: f32| (cx + x * sz * 0.5, cy + y * sz * 0.5);
-        match a {
-            Action::Launch { .. } => {
-                let (x1, y1) = q(-0.56, 0.56);
-                let (x2, y2) = q(0.0, -0.60);
-                let (x3, y3) = q(0.56, 0.56);
-                self.line(x1, y1, x2, y2, sw, c);
-                self.line(x2, y2, x3, y3, sw, c);
-                let (x4, y4) = q(-0.30, 0.18);
-                let (x5, y5) = q(0.30, 0.18);
-                self.line(x4, y4, x5, y5, sw, c);
+    fn draw_icon_id(&mut self, cx: f32, cy: f32, sz: f32, icon: IconId, c: Color) {
+        struct CanvasIconAdapter<'a> {
+            canvas: &'a mut Canvas,
+            color: Color,
+        }
+        impl IconDraw for CanvasIconAdapter<'_> {
+            fn line(&mut self, x0: f32, y0: f32, x1: f32, y1: f32, width: f32, alpha: f32) {
+                self.canvas.line(x0, y0, x1, y1, width, self.color.with_alpha(self.color.a * alpha));
             }
-            Action::Pause => {
-                let hw = sz * 0.12;
-                let hh = sz * 0.40;
-                let gap = sz * 0.18;
-                self.fill_rr(cx - gap - hw, cy - hh, cx - gap + hw, cy + hh, hw * 0.7, c);
-                self.fill_rr(cx + gap - hw, cy - hh, cx + gap + hw, cy + hh, hw * 0.7, c);
+            fn fill_rr(&mut self, x0: f32, y0: f32, x1: f32, y1: f32, r: f32, alpha: f32) {
+                self.canvas.fill_rr(x0, y0, x1, y1, r, self.color.with_alpha(self.color.a * alpha));
             }
-            Action::Play => {
-                let (x1, y1) = q(-0.36, -0.54);
-                let (x2, y2) = q(-0.36, 0.54);
-                let (x3, y3) = q(0.54, 0.0);
-                self.triangle(x1, y1, x2, y2, x3, y3, c);
+            fn stroke_rr(&mut self, x0: f32, y0: f32, x1: f32, y1: f32, r: f32, width: f32, alpha: f32) {
+                self.canvas.stroke_rr(x0, y0, x1, y1, r, width, self.color.with_alpha(self.color.a * alpha));
             }
-            Action::TogglePlayback => {
-                let (x1, y1) = q(-0.60, -0.42);
-                let (x2, y2) = q(-0.60, 0.42);
-                let (x3, y3) = q(0.04, 0.0);
-                self.triangle(x1, y1, x2, y2, x3, y3, c);
-                let bw = sz * 0.10;
-                self.fill_rr(cx + sz * 0.16, cy - sz * 0.24, cx + sz * 0.16 + bw, cy + sz * 0.24, bw * 0.45, c);
-                self.fill_rr(cx + sz * 0.34, cy - sz * 0.24, cx + sz * 0.34 + bw, cy + sz * 0.24, bw * 0.45, c);
+            fn fill_circle(&mut self, cx: f32, cy: f32, r: f32, alpha: f32) {
+                self.canvas.circle(cx, cy, r, self.color.with_alpha(self.color.a * alpha));
             }
-            Action::ToggleMute | Action::Volume(_) | Action::VolumeSet(_) => {
-                let is_mute = matches!(a, Action::ToggleMute) && muted;
-                self.draw_speaker(cx, cy, sz, is_mute, c);
+            fn stroke_circle(&mut self, cx: f32, cy: f32, r: f32, width: f32, alpha: f32) {
+                self.canvas.circle_stroke(cx, cy, r, width, self.color.with_alpha(self.color.a * alpha));
             }
-            Action::Brightness(_) | Action::BrightnessSet(_) => {
-                self.draw_sun(cx, cy, sz, c);
-            }
-            Action::Screenshot => {
-                self.stroke_rr(
-                    cx - sz * 0.50,
-                    cy - sz * 0.30,
-                    cx + sz * 0.50,
-                    cy + sz * 0.36,
-                    sz * 0.15,
-                    sw,
-                    c,
-                );
-                self.fill_rr(
-                    cx - sz * 0.19,
-                    cy - sz * 0.46,
-                    cx + sz * 0.19,
-                    cy - sz * 0.30,
-                    sz * 0.06,
-                    c,
-                );
-                self.circle_stroke(cx, cy + sz * 0.03, sz * 0.18, sw, c);
-            }
-            Action::Seek(v) => {
-                let dir = if *v < 0 { -1.0 } else { 1.0 };
-                self.draw_seek_arrows(cx, cy, sz, dir, 1.0, 1.0, c);
-            }
-            Action::Hotkey { .. } => {
-                self.stroke_rr(
-                    cx - sz * 0.48,
-                    cy - sz * 0.34,
-                    cx + sz * 0.48,
-                    cy + sz * 0.34,
-                    sz * 0.14,
-                    sw,
-                    c,
-                );
-                self.line(cx - sz * 0.24, cy - sz * 0.06, cx + sz * 0.24, cy - sz * 0.06, sw * 0.85, c);
-                self.line(cx - sz * 0.16, cy + sz * 0.14, cx + sz * 0.16, cy + sz * 0.14, sw * 0.85, c);
-            }
-            Action::ToggleMicMute => {
-                self.stroke_rr(cx - sz * 0.18, cy - sz * 0.46, cx + sz * 0.18, cy + sz * 0.08, sz * 0.18, sw, c);
-                self.line(cx, cy + sz * 0.26, cx, cy + sz * 0.46, sw, c);
-                self.line(cx - sz * 0.22, cy + sz * 0.46, cx + sz * 0.22, cy + sz * 0.46, sw, c);
-            }
-            Action::PasteSignature { .. } | Action::WriteWords => {
-                self.line(cx - sz * 0.38, cy + sz * 0.36, cx + sz * 0.32, cy - sz * 0.36, sw, c);
-                self.line(cx - sz * 0.42, cy + sz * 0.40, cx - sz * 0.18, cy + sz * 0.34, sw * 0.9, c);
-                self.line(cx + sz * 0.12, cy + sz * 0.40, cx + sz * 0.46, cy + sz * 0.40, sw * 0.75, c);
-            }
-            Action::ZoomStep(_) | Action::ScrollH(_) => {
-                self.circle_stroke(cx - sz * 0.08, cy - sz * 0.08, sz * 0.30, sw, c);
-                self.line(cx + sz * 0.14, cy + sz * 0.14, cx + sz * 0.42, cy + sz * 0.42, sw, c);
-            }
-            Action::RunWorkflow { .. } => {
-                let (x1, y1) = q(-0.20, -0.52);
-                let (x2, y2) = q(-0.42, 0.05);
-                let (x3, y3) = q(0.06, 0.05);
-                let (x4, y4) = q(-0.14, 0.56);
-                let (x5, y5) = q(0.42, -0.10);
-                let (x6, y6) = q(0.04, -0.10);
-                self.line(x1, y1, x2, y2, sw, c);
-                self.line(x2, y2, x3, y3, sw, c);
-                self.line(x3, y3, x4, y4, sw, c);
-                self.line(x4, y4, x5, y5, sw, c);
-                self.line(x5, y5, x6, y6, sw, c);
-                self.line(x6, y6, x1, y1, sw, c);
-            }
-            Action::OpenRoulette => {
-                self.circle_stroke(cx, cy, sz * 0.42, sw, c);
-                self.circle(cx, cy, sz * 0.13, c);
-            }
-            _ => {
-                // Clean subtle diamond glyph for utility actions
-                let r = sz * 0.36;
-                self.line(cx, cy - r, cx + r, cy, sw, c);
-                self.line(cx + r, cy, cx, cy + r, sw, c);
-                self.line(cx, cy + r, cx - r, cy, sw, c);
-                self.line(cx - r, cy, cx, cy - r, sw, c);
+            fn fill_tri(&mut self, ax: f32, ay: f32, bx: f32, by: f32, cx: f32, cy: f32, alpha: f32) {
+                self.canvas.triangle(ax, ay, bx, by, cx, cy, self.color.with_alpha(self.color.a * alpha));
             }
         }
+        let mut ad = CanvasIconAdapter {
+            canvas: self,
+            color: c,
+        };
+        icons::draw_icon(&mut ad, icon, cx, cy, sz);
+    }
+
+    fn draw_icon(&mut self, cx: f32, cy: f32, sz: f32, a: &Action, muted: bool, c: Color) {
+        self.draw_icon_id(cx, cy, sz, IconId::for_action(a, muted), c);
     }
 
     fn draw_speaker(&mut self, cx: f32, cy: f32, sz: f32, muted: bool, c: Color) {
-        let sw = (sz * 0.10).max(1.5);
-        let q = |x: f32, y: f32| (cx + x * sz * 0.5, cy + y * sz * 0.5);
-        let (x1, y1) = q(-0.70, -0.24);
-        let (x2, y2) = q(-0.34, -0.24);
-        let (x3, y3) = q(0.05, -0.58);
-        let (x4, y4) = q(0.05, 0.58);
-        let (x5, y5) = q(-0.34, 0.24);
-        let (x6, y6) = q(-0.70, 0.24);
-        self.line(x1, y1, x2, y2, sw, c);
-        self.line(x2, y2, x3, y3, sw, c);
-        self.line(x3, y3, x4, y4, sw, c);
-        self.line(x4, y4, x5, y5, sw, c);
-        self.line(x5, y5, x6, y6, sw, c);
-        self.line(x6, y6, x1, y1, sw, c);
-        if muted {
-            let (a1, b1) = q(0.32, -0.26);
-            let (a2, b2) = q(0.78, 0.26);
-            let (c1, d1) = q(0.78, -0.26);
-            let (c2, d2) = q(0.32, 0.26);
-            self.line(a1, b1, a2, b2, sw, c);
-            self.line(c1, d1, c2, d2, sw, c);
-        } else {
-            for r_fac in [0.34f32, 0.62f32] {
-                let rad = sz * 0.5 * r_fac;
-                let ox = cx + sz * 0.08;
-                let steps = 8;
-                for i in 0..steps {
-                    let a0 = -0.78 + (i as f32 / steps as f32) * 1.56;
-                    let a1 = -0.78 + ((i + 1) as f32 / steps as f32) * 1.56;
-                    self.line(
-                        ox + rad * a0.cos(),
-                        cy + rad * a0.sin(),
-                        ox + rad * a1.cos(),
-                        cy + rad * a1.sin(),
-                        sw * 0.9,
-                        c,
-                    );
-                }
-            }
-        }
+        self.draw_icon_id(cx, cy, sz, if muted { IconId::VolumeOff } else { IconId::VolumeOn }, c);
     }
 
     fn draw_sun(&mut self, cx: f32, cy: f32, sz: f32, c: Color) {
-        let sw = (sz * 0.10).max(1.5);
-        self.circle(cx, cy, sz * 0.21, c);
-        for i in 0..8 {
-            let ang = i as f32 * std::f32::consts::FRAC_PI_4;
-            let r0 = sz * 0.34;
-            let r1 = sz * 0.49;
-            self.line(
-                cx + ang.cos() * r0,
-                cy + ang.sin() * r0,
-                cx + ang.cos() * r1,
-                cy + ang.sin() * r1,
-                sw,
-                c,
-            );
-        }
+        self.draw_icon_id(cx, cy, sz, IconId::Sun, c);
     }
 
     fn draw_seek_arrows(
@@ -1471,27 +1349,26 @@ impl Canvas {
         } else {
             "Segoe UI"
         };
-        let face = wide(face_name);
-        let mut font = CreateFontW(
-            -font_px,
-            0,
-            0,
-            0,
-            weight,
-            0,
-            0,
-            0,
-            1,
-            0,
-            0,
-            4, // ANTIALIASED_QUALITY (clean grayscale alpha, no ClearType fringes)
-            0,
-            face.as_ptr(),
-        );
-        if font == 0 {
-            let fb = wide("Segoe UI");
-            font = CreateFontW(-font_px, 0, 0, 0, weight, 0, 0, 0, 1, 0, 0, 4, 0, fb.as_ptr());
+        thread_local! {
+            static FONT_CACHE: std::cell::RefCell<std::collections::HashMap<(i32, i32), Handle>> =
+                std::cell::RefCell::new(std::collections::HashMap::new());
         }
+        let font = FONT_CACHE.with(|fc| {
+            let mut map = fc.borrow_mut();
+            if let Some(&h) = map.get(&(font_px, weight)) {
+                return h;
+            }
+            let face = wide(face_name);
+            let mut f = CreateFontW(
+                -font_px, 0, 0, 0, weight, 0, 0, 0, 1, 0, 0, 4, 0, face.as_ptr(),
+            );
+            if f == 0 {
+                let fb = wide("Segoe UI");
+                f = CreateFontW(-font_px, 0, 0, 0, weight, 0, 0, 0, 1, 0, 0, 4, 0, fb.as_ptr());
+            }
+            map.insert((font_px, weight), f);
+            f
+        });
         let old_font = SelectObject(scratch.dc, font);
         SetBkMode(scratch.dc, 1); // TRANSPARENT
         SetBkColor(scratch.dc, 0x000000);
@@ -1525,7 +1402,6 @@ impl Canvas {
             }
         }
         SelectObject(scratch.dc, old_font);
-        DeleteObject(font);
     }
 
     unsafe fn present(
@@ -1584,8 +1460,8 @@ struct RenderAnim {
     seek_bump: f32,
     gesture_bloom: f32,
     gesture_shake: f32,
-    roulette_angle: f32,
-    roulette_hover: f32,
+    roulette_weights: [f32; 12],
+    pointer_angle: Option<f32>,
 }
 
 fn circular_angle_diff(from: f32, to: f32) -> f32 {
@@ -1703,6 +1579,52 @@ unsafe fn render_toast_frame(
     c.present(toast_hwnd, px, py, enter.clamp(0.0, 1.0), out_surface);
 }
 
+#[derive(Default)]
+struct RouletteStaticCache {
+    key: u64,
+    w: usize,
+    h: usize,
+    px: Vec<u8>,
+    wedge_masks: Vec<Vec<(u32, u8)>>,
+    wedge_rim_masks: Vec<Vec<(u32, u8)>>,
+}
+
+#[derive(Default)]
+struct HandwritingStaticCache {
+    key: u64,
+    w: usize,
+    h: usize,
+    px: Vec<u8>,
+}
+
+fn roulette_cache_key(
+    slots: &[RouletteSlot],
+    radius: f32,
+    show_labels: bool,
+    px: i32,
+    py: i32,
+    dark: bool,
+    opacity: f32,
+    style: OverlayStyleConfig,
+) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    slots.len().hash(&mut h);
+    for s in slots {
+        s.display_label().hash(&mut h);
+        IconId::for_slot(s.icon.as_deref(), &s.action, false).key().hash(&mut h);
+    }
+    (radius.round() as i32).hash(&mut h);
+    show_labels.hash(&mut h);
+    px.hash(&mut h);
+    py.hash(&mut h);
+    dark.hash(&mut h);
+    ((opacity * 100.0).round() as i32).hash(&mut h);
+    style.accent_rgb.hash(&mut h);
+    (style.style as u8).hash(&mut h);
+    h.finish()
+}
+
 unsafe fn render_frame(
     hwnd: Handle,
     content: &OverlayContent,
@@ -1715,6 +1637,8 @@ unsafe fn render_frame(
     out_surface: &mut CachedSurface,
     text_scratch: &mut CachedSurface,
     backdrop: &mut BackdropCache,
+    roulette_cache: &mut RouletteStaticCache,
+    hw_cache: &mut HandwritingStaticCache,
 ) {
     let use_blur =
         prefs.transparency && can_capture_backdrop && !matches!(style_cfg.style, GlassStyle::Frosted);
@@ -1799,10 +1723,14 @@ unsafe fn render_frame(
                 } else {
                     theme.label_secondary
                 };
+                let icon_sz = if is_sel { s(24.0) } else { s(21.0) };
+                if is_sel {
+                    c.circle(scx, by0 + s(27.0), s(16.0), icon_col.with_alpha(0.14));
+                }
                 c.draw_icon(
                     scx,
                     by0 + s(27.0),
-                    s(22.0),
+                    icon_sz,
                     act,
                     *muted == Some(true),
                     icon_col,
@@ -1830,21 +1758,17 @@ unsafe fn render_frame(
             radius,
             show_labels,
             anchor,
-            profile_name,
+            title,
+            ..
         } => {
-            let pop_scale = if prefs.animations {
-                0.86 + 0.14 * enter
-            } else {
-                1.0
-            };
-            let outer_r = s(radius.clamp(108.0, 190.0)) * pop_scale;
+            let n = slots.len().max(1);
+            let outer_r = s(radius.clamp(100.0, 185.0));
             let inner_r = outer_r * 0.37;
-            let pad = s(30.0);
+            let pad = s(28.0);
             let diam = outer_r * 2.0;
             let cw = (diam + pad * 2.0).round() as usize;
             let ch = cw;
 
-            // Keep circular wheel fully inside the active monitor work area.
             let min_x = mx + s(8.0) as i32;
             let max_x = mx + mw - cw as i32 - s(8.0) as i32;
             let min_y = my + s(8.0) as i32;
@@ -1852,52 +1776,94 @@ unsafe fn render_frame(
             let px = (anchor.0 - cw as i32 / 2).clamp(min_x.min(max_x), max_x.max(min_x));
             let py = (anchor.1 - ch as i32 / 2).clamp(min_y.min(max_y), max_y.max(min_y));
 
-            if use_blur {
-                backdrop.capture_and_blur(px, py, cw, ch);
-            }
-            let bd = if use_blur && !backdrop.rgb.is_empty() {
-                Some(&*backdrop)
-            } else {
-                None
-            };
-
-            let mut c = Canvas::new(cw, ch);
             let cx = cw as f32 * 0.5;
             let cy = ch as f32 * 0.5;
-            // Pure circular Liquid Glass outer disc (rr_sdf with r = outer_r).
-            c.liquid_glass(
-                cx - outer_r,
-                cy - outer_r,
-                cx + outer_r,
-                cy + outer_r,
-                outer_r,
-                opacity,
-                theme,
-                bd,
-                scale,
-            );
-
-            // Spring-gliding 36° wedge highlight ring between inner_r and outer_r - 5px.
-            let sector = std::f32::consts::TAU / 10.0;
+            let sector = std::f32::consts::TAU / n as f32;
             let half_sector = sector * 0.5;
-            let sel_vis = anim.roulette_hover.clamp(0.0, 1.0);
-            if sel_vis > 0.01 {
+
+            // Build static glass disc + backdrop + dividers + base icons + precomputed wedge masks ONCE!
+            let key = roulette_cache_key(slots, *radius, *show_labels, px, py, prefs.dark, opacity, style_cfg);
+            if roulette_cache.key != key || roulette_cache.w != cw || roulette_cache.h != ch {
+                if use_blur {
+                    backdrop.capture_and_blur(px, py, cw, ch);
+                }
+                let bd = if use_blur && !backdrop.rgb.is_empty() {
+                    Some(&*backdrop)
+                } else {
+                    None
+                };
+                let mut base = Canvas::new(cw, ch);
+                base.liquid_glass(
+                    cx - outer_r,
+                    cy - outer_r,
+                    cx + outer_r,
+                    cy + outer_r,
+                    outer_r,
+                    opacity,
+                    theme,
+                    bd,
+                    scale,
+                );
+                if n >= 2 {
+                    let div_col = if theme.dark {
+                        Color::rgba(255, 255, 255, 0.11)
+                    } else {
+                        Color::rgba(0, 0, 0, 0.08)
+                    };
+                    for i in 0..n {
+                        let a = -std::f32::consts::FRAC_PI_2 - half_sector + i as f32 * sector;
+                        let r0 = inner_r + s(4.0);
+                        let r1 = outer_r - s(6.0);
+                        base.line(
+                            cx + a.cos() * r0,
+                            cy + a.sin() * r0,
+                            cx + a.cos() * r1,
+                            cy + a.sin() * r1,
+                            s(0.9),
+                            div_col,
+                        );
+                    }
+                }
+                let r_mid = (inner_r + outer_r) * 0.50;
+                for (i, slot) in slots.iter().enumerate() {
+                    let ang = if n == 1 {
+                        -std::f32::consts::FRAC_PI_2
+                    } else {
+                        -std::f32::consts::FRAC_PI_2 + i as f32 * sector
+                    };
+                    let sx = cx + ang.cos() * r_mid;
+                    let sy = cy + ang.sin() * r_mid;
+                    let icon = IconId::for_slot(slot.icon.as_deref(), &slot.action, false);
+                    if *show_labels {
+                        base.draw_icon_id(sx, sy - s(9.0), s(17.5), icon, theme.label_secondary);
+                        let lbl = truncate_chars(&slot.display_label(), 11);
+                        base.draw_text(
+                            &lbl,
+                            (sx - s(36.0)) as i32,
+                            (sy + s(2.5)) as i32,
+                            s(72.0) as i32,
+                            s(18.0) as i32,
+                            s(10.5).round().max(10.0) as i32,
+                            500,
+                            theme.label_secondary,
+                            true,
+                            text_scratch,
+                        );
+                    } else {
+                        base.draw_icon_id(sx, sy, s(22.0), icon, theme.label_secondary);
+                    }
+                }
+
+                // Precompute compact `(pixel_index, coverage_u8)` masks for EVERY wedge ONCE.
+                // Spin/hover frames do ZERO `hypot`/`atan2`/`smooth_cov` -> ~0.3 ms/frame!
+                let mut wedge_masks = vec![Vec::<(u32, u8)>::new(); n];
+                let mut wedge_rim_masks = vec![Vec::<(u32, u8)>::new(); n];
                 let r_in_hi = inner_r + s(4.0);
                 let r_out_hi = outer_r - s(6.0);
                 let ix0 = (cx - outer_r - 2.0).max(0.0) as usize;
                 let iy0 = (cy - outer_r - 2.0).max(0.0) as usize;
                 let ix1 = (cx + outer_r + 2.0).ceil().min(cw as f32) as usize;
                 let iy1 = (cy + outer_r + 2.0).ceil().min(ch as f32) as usize;
-                let hi_col = if theme.dark {
-                    theme.accent.with_alpha(0.32 * sel_vis)
-                } else {
-                    theme.accent.with_alpha(0.18 * sel_vis)
-                };
-                let rim_col = if theme.dark {
-                    theme.accent_light.with_alpha(0.75 * sel_vis)
-                } else {
-                    theme.accent.with_alpha(0.65 * sel_vis)
-                };
                 for y in iy0..iy1 {
                     let dy = y as f32 + 0.5 - cy;
                     for x in ix0..ix1 {
@@ -1906,107 +1872,143 @@ unsafe fn render_frame(
                         if rad < r_in_hi - 2.0 || rad > r_out_hi + 2.0 {
                             continue;
                         }
-                        let ang = dy.atan2(dx);
-                        let da = circular_angle_diff(anim.roulette_angle, ang).abs();
-                        if da > half_sector + 0.05 {
-                            continue;
-                        }
-                        let d_rad_in = r_in_hi - rad;
-                        let d_rad_out = rad - r_out_hi;
-                        let d_ang = (da - half_sector) * rad;
-                        let sd = d_rad_in.max(d_rad_out).max(d_ang);
+                        let (wi, da) = if n == 1 {
+                            (0usize, 0.0f32)
+                        } else {
+                            let mut a = dy.atan2(dx) + std::f32::consts::FRAC_PI_2;
+                            if a < 0.0 {
+                                a += std::f32::consts::TAU;
+                            }
+                            let wi = (((a + half_sector) / sector).floor() as usize) % n;
+                            let wc = wi as f32 * sector;
+                            let da = circular_angle_diff(wc, a).abs();
+                            (wi, da)
+                        };
+                        let sd = if n == 1 {
+                            (r_in_hi - rad).max(rad - r_out_hi)
+                        } else {
+                            (r_in_hi - rad).max(rad - r_out_hi).max((da - half_sector) * rad)
+                        };
                         let cov = Canvas::smooth_cov(sd);
-                        if cov > 0.002 {
-                            c.blend_px(x, y, hi_col.r, hi_col.g, hi_col.b, cov * hi_col.a);
-                            let rim_d = (rad - r_out_hi + s(1.2)).abs() - s(1.2);
+                        if cov > 0.01 {
+                            let pidx = (y * cw + x) as u32;
+                            wedge_masks[wi].push((pidx, (cov * 255.0).round() as u8));
+                            let rim_d = (rad - r_out_hi + s(1.4)).abs() - s(1.4);
                             let rim_cov = Canvas::smooth_cov(rim_d) * cov;
-                            if rim_cov > 0.01 {
-                                c.blend_px(x, y, rim_col.r, rim_col.g, rim_col.b, rim_cov * rim_col.a);
+                            if rim_cov > 0.02 {
+                                wedge_rim_masks[wi].push((pidx, (rim_cov * 255.0).round() as u8));
                             }
                         }
                     }
                 }
-            }
 
-            // Subtle radial divider hairlines separating the 10 wedges.
-            let div_col = if theme.dark {
-                Color::rgba(255, 255, 255, 0.11)
-            } else {
-                Color::rgba(0, 0, 0, 0.08)
-            };
-            for i in 0..10 {
-                let a = -std::f32::consts::FRAC_PI_2 - half_sector + i as f32 * sector;
-                let r0 = inner_r + s(4.0);
-                let r1 = outer_r - s(6.0);
-                c.line(
-                    cx + a.cos() * r0,
-                    cy + a.sin() * r0,
-                    cx + a.cos() * r1,
-                    cy + a.sin() * r1,
-                    s(0.9),
-                    div_col,
-                );
-            }
-
-            // Wedge labels & crisp icons at mid radius.
-            let r_mid = (inner_r + outer_r) * 0.50;
-            for (i, slot) in slots.iter().enumerate() {
-                let ang = -std::f32::consts::FRAC_PI_2 + i as f32 * sector;
-                let sx = cx + ang.cos() * r_mid;
-                let sy = cy + ang.sin() * r_mid;
-                let is_sel = *selected == Some(i);
-                let glyph_col = if is_sel {
-                    if theme.dark {
-                        theme.label_primary
-                    } else {
-                        theme.accent
-                    }
+                // Draw static central hub disc into cache too!
+                let hub_fill = if theme.dark {
+                    Color::rgba(22, 22, 26, 0.90)
                 } else {
-                    theme.label_secondary
+                    Color::rgba(255, 255, 255, 0.92)
                 };
-                if *show_labels {
-                    c.draw_icon(sx, sy - s(9.0), s(16.0), &slot.action, false, glyph_col);
-                    let lbl = truncate_chars(&slot.display_label(), 10);
-                    c.draw_text(
-                        &lbl,
-                        (sx - s(32.0)) as i32,
-                        (sy + s(2.0)) as i32,
-                        s(64.0) as i32,
-                        s(18.0) as i32,
-                        s(10.5).round().max(10.0) as i32,
-                        if is_sel { 600 } else { 500 },
-                        if is_sel {
+                let hub_rim = if theme.dark {
+                    Color::rgba(255, 255, 255, 0.20)
+                } else {
+                    Color::rgba(0, 0, 0, 0.11)
+                };
+                base.circle(cx, cy, inner_r, hub_fill);
+                base.circle_stroke(cx, cy, inner_r, s(1.0), hub_rim);
+
+                roulette_cache.key = key;
+                roulette_cache.w = cw;
+                roulette_cache.h = ch;
+                roulette_cache.px = base.px;
+                roulette_cache.wedge_masks = wedge_masks;
+                roulette_cache.wedge_rim_masks = wedge_rim_masks;
+            }
+
+            let mut c = Canvas {
+                w: cw,
+                h: ch,
+                px: roulette_cache.px.clone(),
+            };
+
+            // Silky cross-faded wedge highlights using precomputed masks (ZERO trig!).
+            let hi_rgb = theme.accent;
+            let rim_rgb = if theme.dark { theme.accent_light } else { theme.accent };
+            let hi_base_a = if theme.dark { 0.30 } else { 0.19 };
+            let rim_base_a = if theme.dark { 0.80 } else { 0.70 };
+            let r_mid = (inner_r + outer_r) * 0.50;
+            for i in 0..n.min(12) {
+                let wgt = anim.roulette_weights[i].clamp(0.0, 1.0);
+                if wgt <= 0.01 {
+                    continue;
+                }
+                if let Some(mask) = roulette_cache.wedge_masks.get(i) {
+                    let fa = hi_base_a * wgt;
+                    for &(pidx, cov_u8) in mask {
+                        let y = pidx as usize / cw;
+                        let x = pidx as usize % cw;
+                        c.blend_px(x, y, hi_rgb.r, hi_rgb.g, hi_rgb.b, (cov_u8 as f32 / 255.0) * fa);
+                    }
+                }
+                if let Some(rmask) = roulette_cache.wedge_rim_masks.get(i) {
+                    let ra = rim_base_a * wgt;
+                    for &(pidx, cov_u8) in rmask {
+                        let y = pidx as usize / cw;
+                        let x = pidx as usize % cw;
+                        c.blend_px(x, y, rim_rgb.r, rim_rgb.g, rim_rgb.b, (cov_u8 as f32 / 255.0) * ra);
+                    }
+                }
+                if wgt > 0.35 {
+                    if let Some(slot) = slots.get(i) {
+                        let ang = if n == 1 {
+                            -std::f32::consts::FRAC_PI_2
+                        } else {
+                            -std::f32::consts::FRAC_PI_2 + i as f32 * sector
+                        };
+                        let sx = cx + ang.cos() * r_mid;
+                        let sy = cy + ang.sin() * r_mid;
+                        let active_col = if theme.dark {
                             theme.label_primary
                         } else {
-                            theme.label_secondary
-                        },
-                        true,
-                        text_scratch,
-                    );
-                } else {
-                    c.draw_icon(sx, sy, s(20.0), &slot.action, false, glyph_col);
+                            theme.accent
+                        }
+                        .with_alpha(wgt);
+                        let icon = IconId::for_slot(slot.icon.as_deref(), &slot.action, false);
+                        if *show_labels {
+                            c.draw_icon_id(sx, sy - s(9.0), s(17.5 + 1.8 * wgt), icon, active_col);
+                            let lbl = truncate_chars(&slot.display_label(), 11);
+                            c.draw_text(
+                                &lbl,
+                                (sx - s(36.0)) as i32,
+                                (sy + s(2.5)) as i32,
+                                s(72.0) as i32,
+                                s(18.0) as i32,
+                                s(10.5).round().max(10.0) as i32,
+                                600,
+                                active_col,
+                                true,
+                                text_scratch,
+                            );
+                        } else {
+                            c.draw_icon_id(sx, sy, s(22.0 + 2.2 * wgt), icon, active_col);
+                        }
+                    }
                 }
             }
 
-            // Elevated central hub disc.
-            let hub_fill = if theme.dark {
-                Color::rgba(22, 22, 26, 0.88)
-            } else {
-                Color::rgba(255, 255, 255, 0.90)
-            };
-            let hub_rim = if theme.dark {
-                Color::rgba(255, 255, 255, 0.18)
-            } else {
-                Color::rgba(0, 0, 0, 0.10)
-            };
-            c.circle(cx, cy, inner_r, hub_fill);
-            c.circle_stroke(cx, cy, inner_r, s(1.0), hub_rim);
+            // Continuous live polar dial dot orbiting the hub rim at exact finger angle!
+            if let Some(pa) = anim.pointer_angle {
+                let dr = inner_r + s(1.0);
+                let dx = cx + pa.cos() * dr;
+                let dy = cy + pa.sin() * dr;
+                c.circle(dx, dy, s(6.5), rim_rgb.with_alpha(0.28));
+                c.circle(dx, dy, s(3.4), rim_rgb);
+            }
 
-            if let Some(idx) = *selected {
+            if let Some(idx) = selected.filter(|i| *i < slots.len()) {
                 let slot = &slots[idx];
-                let title = truncate_chars(&slot.display_label(), 12);
+                let lbl = truncate_chars(&slot.display_label(), 12);
                 c.draw_text(
-                    &title,
+                    &lbl,
                     (cx - inner_r + s(6.0)) as i32,
                     (cy - s(16.0)) as i32,
                     (inner_r * 2.0 - s(12.0)) as i32,
@@ -2017,7 +2019,7 @@ unsafe fn render_frame(
                     true,
                     text_scratch,
                 );
-                let sub = format!("{}/10", idx + 1);
+                let sub = format!("{}/{}", idx + 1, n);
                 c.draw_text(
                     &sub,
                     (cx - inner_r + s(6.0)) as i32,
@@ -2026,18 +2028,14 @@ unsafe fn render_frame(
                     s(16.0) as i32,
                     s(10.5).round().max(10.0) as i32,
                     500,
-                    if theme.dark {
-                        theme.accent_light
-                    } else {
-                        theme.accent
-                    },
+                    rim_rgb,
                     true,
                     text_scratch,
                 );
             } else {
-                let prof = truncate_chars(profile_name, 13);
+                let hd = truncate_chars(title, 13);
                 c.draw_text(
-                    &prof,
+                    &hd,
                     (cx - inner_r + s(6.0)) as i32,
                     (cy - s(14.0)) as i32,
                     (inner_r * 2.0 - s(12.0)) as i32,
@@ -2369,60 +2367,82 @@ unsafe fn render_frame(
             recognized,
             progress,
         } => {
-            let body_w = s(492.0);
-            let body_h = s(174.0);
+            let body_w = s(512.0);
+            let body_h = s(178.0);
             let pad = s(28.0);
             let cw = (body_w + pad * 2.0).round() as usize;
             let ch = (body_h + pad * 2.0).round() as usize;
             let px = mx + (mw - cw as i32) / 2;
             let py = my + mh - s(48.0) as i32 - body_h as i32 - pad as i32 + slide as i32;
 
-            if use_blur {
-                backdrop.capture_and_blur(px, py, cw, ch);
-            }
-            let bd = if use_blur && !backdrop.rgb.is_empty() {
-                Some(&*backdrop)
-            } else {
-                None
-            };
-
-            let mut c = Canvas::new(cw, ch);
             let bx0 = pad;
             let by0 = pad;
             let bx1 = bx0 + body_w;
             let by1 = by0 + body_h;
-            c.liquid_glass(bx0, by0, bx1, by1, s(26.0), opacity, theme, bd, scale);
-
-            // Header micro-bar
-            c.draw_text(
-                "Write words · Alt+drag to write · Esc to exit",
-                (bx0 + s(20.0)) as i32,
-                (by0 + s(12.0)) as i32,
-                (body_w - s(40.0)) as i32,
-                s(18.0) as i32,
-                s(11.0).round() as i32,
-                500,
-                theme.label_secondary,
-                false,
-                text_scratch,
-            );
-
-            // Subtle baseline dots directly on glass
             let gx0 = bx0 + s(22.0);
             let gy0 = by0 + s(34.0);
             let gw = body_w - s(44.0);
-            let gh = s(92.0);
-            let base_y = gy0 + gh * 0.78;
-            let dot_col = if theme.dark {
-                Color::rgba(255, 255, 255, 0.16)
-            } else {
-                Color::rgba(0, 0, 0, 0.14)
+            let gh = s(96.0);
+
+            // Cache static frosted writing pad background -> live ink renders in < 0.3 ms!
+            let hw_key = {
+                use std::hash::{Hash, Hasher};
+                let mut h = std::collections::hash_map::DefaultHasher::new();
+                cw.hash(&mut h);
+                ch.hash(&mut h);
+                px.hash(&mut h);
+                py.hash(&mut h);
+                prefs.dark.hash(&mut h);
+                ((opacity * 100.0).round() as i32).hash(&mut h);
+                style_cfg.accent_rgb.hash(&mut h);
+                (style_cfg.style as u8).hash(&mut h);
+                h.finish()
             };
-            let mut dx = gx0;
-            while dx < gx0 + gw {
-                c.circle(dx, base_y, s(1.1), dot_col);
-                dx += s(10.0);
+            if hw_cache.key != hw_key || hw_cache.w != cw || hw_cache.h != ch {
+                if use_blur {
+                    backdrop.capture_and_blur(px, py, cw, ch);
+                }
+                let bd = if use_blur && !backdrop.rgb.is_empty() {
+                    Some(&*backdrop)
+                } else {
+                    None
+                };
+                let mut base = Canvas::new(cw, ch);
+                base.liquid_glass(bx0, by0, bx1, by1, s(26.0), opacity, theme, bd, scale);
+                base.draw_text(
+                    "Write words · Alt+drag to write · Esc to exit",
+                    (bx0 + s(20.0)) as i32,
+                    (by0 + s(12.0)) as i32,
+                    (body_w - s(40.0)) as i32,
+                    s(18.0) as i32,
+                    s(11.0).round() as i32,
+                    500,
+                    theme.label_secondary,
+                    false,
+                    text_scratch,
+                );
+                let base_y = gy0 + gh * 0.78;
+                let dot_col = if theme.dark {
+                    Color::rgba(255, 255, 255, 0.16)
+                } else {
+                    Color::rgba(0, 0, 0, 0.14)
+                };
+                let mut dx = gx0;
+                while dx < gx0 + gw {
+                    base.circle(dx, base_y, s(1.1), dot_col);
+                    dx += s(10.0);
+                }
+                hw_cache.key = hw_key;
+                hw_cache.w = cw;
+                hw_cache.h = ch;
+                hw_cache.px = base.px;
             }
+
+            let mut c = Canvas {
+                w: cw,
+                h: ch,
+                px: hw_cache.px.clone(),
+            };
 
             let ink_col = if theme.dark {
                 theme.accent_light
@@ -2430,7 +2450,16 @@ unsafe fn render_frame(
                 theme.accent
             };
             let draw_stroke = |canvas: &mut Canvas, pts: &[Point]| {
-                if pts.len() < 2 {
+                if pts.is_empty() {
+                    return;
+                }
+                if pts.len() == 1 {
+                    canvas.circle(
+                        gx0 + pts[0].x.clamp(0.0, 1.0) * gw,
+                        gy0 + pts[0].y.clamp(0.0, 1.0) * gh,
+                        s(2.4),
+                        ink_col,
+                    );
                     return;
                 }
                 let mut prev = pts[0];
@@ -2451,7 +2480,6 @@ unsafe fn render_frame(
             }
             draw_stroke(&mut c, active);
 
-            // Commit progress hairline at bottom of writing canvas
             let pb_y = by1 - s(38.0);
             c.fill_rr(gx0, pb_y, gx0 + gw, pb_y + s(3.0), s(1.5), theme.track_well);
             let pf = progress.clamp(0.0, 1.0);
@@ -2547,6 +2575,8 @@ fn run_overlay_thread(pair: Arc<(Mutex<Shared>, Condvar)>) {
     let mut backdrop = BackdropCache::new();
     let mut toast_surface = CachedSurface::new();
     let mut toast_backdrop = BackdropCache::new();
+    let mut roulette_cache = RouletteStaticCache::default();
+    let mut hw_cache = HandwritingStaticCache::default();
     let mut prefs = win_theme::read_system_prefs();
     let mut last_prefs_check = Instant::now();
 
@@ -2567,8 +2597,8 @@ fn run_overlay_thread(pair: Arc<(Mutex<Shared>, Condvar)>) {
     let mut shake_sp = Spring::new(0.0);
     let mut toast_enter_sp = Spring::new(0.0);
     let mut toast_pop_sp = Spring::new(0.4);
-    let mut roulette_ang = -std::f32::consts::FRAC_PI_2;
-    let mut roulette_hover_sp = Spring::new(0.0);
+    let mut roulette_weights = [0.0f32; 12];
+    let mut smooth_ptr_angle: Option<f32> = None;
 
     loop {
         let (req, toast_req) = {
@@ -2583,6 +2613,11 @@ fn run_overlay_thread(pair: Arc<(Mutex<Shared>, Condvar)>) {
             }
             if guard.toast.as_ref().is_some_and(|t| now >= t.expires_at) {
                 guard.toast = None;
+            }
+            if guard.instant_hide {
+                guard.instant_hide = false;
+                enter_sp = Spring::new(0.0);
+                toast_enter_sp = Spring::new(0.0);
             }
             let target_hidden =
                 !guard.req.enabled || matches!(guard.req.content, OverlayContent::Hidden);
@@ -2644,14 +2679,12 @@ fn run_overlay_thread(pair: Arc<(Mutex<Shared>, Condvar)>) {
                     OverlayContent::TopDock { selected, .. } => {
                         lens_sp = Spring::new(*selected as f32);
                     }
-                    OverlayContent::Roulette { selected, .. } => {
-                        if let Some(idx) = selected {
-                            roulette_ang = -std::f32::consts::FRAC_PI_2
-                                + *idx as f32 * (std::f32::consts::TAU / 10.0);
-                            roulette_hover_sp = Spring::new(1.0);
-                        } else {
-                            roulette_hover_sp = Spring::new(0.0);
+                    OverlayContent::Roulette { selected, pointer_angle, .. } => {
+                        roulette_weights = [0.0; 12];
+                        if let Some(idx) = selected.filter(|i| *i < 12) {
+                            roulette_weights[idx] = 1.0;
                         }
+                        smooth_ptr_angle = *pointer_angle;
                     }
                     OverlayContent::Level { value, .. } => {
                         level_sp = Spring::new(*value);
@@ -2709,15 +2742,15 @@ fn run_overlay_thread(pair: Arc<(Mutex<Shared>, Condvar)>) {
             }
             last_rendered = req.content.clone();
             if prefs.animations {
-                enter_sp.step(1.0, 420.0, 31.0, dt);
+                enter_sp.step(1.0, 680.0, 44.0, dt);
             } else {
-                enter_sp.pos = (enter_sp.pos + dt / 0.11).min(1.0);
+                enter_sp.pos = (enter_sp.pos + dt / 0.08).min(1.0);
                 enter_sp.vel = 0.0;
             }
         } else if prefs.animations {
-            enter_sp.step(0.0, 520.0, 42.0, dt);
+            enter_sp.step(0.0, 760.0, 48.0, dt);
         } else {
-            enter_sp.pos = (enter_sp.pos - dt / 0.11).max(0.0);
+            enter_sp.pos = (enter_sp.pos - dt / 0.08).max(0.0);
             enter_sp.vel = 0.0;
         }
 
@@ -2731,25 +2764,31 @@ fn run_overlay_thread(pair: Arc<(Mutex<Shared>, Condvar)>) {
                     lens_sp = Spring::new(*selected as f32);
                 }
             }
-            OverlayContent::Roulette { selected, .. } => {
-                let hover_t = if selected.is_some() { 1.0 } else { 0.0 };
-                if prefs.animations {
-                    roulette_hover_sp.step(hover_t, 440.0, 30.0, dt);
-                    animating |= !roulette_hover_sp.settled(hover_t);
-                    if let Some(idx) = selected {
-                        let target_a = -std::f32::consts::FRAC_PI_2
-                            + *idx as f32 * (std::f32::consts::TAU / 10.0);
-                        let diff = circular_angle_diff(roulette_ang, target_a);
-                        roulette_ang += diff * (1.0 - (-22.0 * dt).exp());
+            OverlayContent::Roulette { selected, pointer_angle, .. } => {
+                // Silky fast cross-fade between adjacent wedges (~50ms fade)
+                let fade = 1.0 - (-28.0 * dt).exp();
+                for i in 0..12 {
+                    let target = if *selected == Some(i) { 1.0 } else { 0.0 };
+                    let diff = target - roulette_weights[i];
+                    if diff.abs() > 0.008 {
+                        roulette_weights[i] += diff * fade;
+                        animating = true;
+                    } else {
+                        roulette_weights[i] = target;
+                    }
+                }
+                match (smooth_ptr_angle, *pointer_angle) {
+                    (Some(cur), Some(tgt)) => {
+                        let diff = circular_angle_diff(cur, tgt);
                         if diff.abs() > 0.004 {
+                            smooth_ptr_angle = Some(cur + diff * (1.0 - (-42.0 * dt).exp()));
                             animating = true;
+                        } else {
+                            smooth_ptr_angle = Some(tgt);
                         }
                     }
-                } else {
-                    roulette_hover_sp = Spring::new(hover_t);
-                    if let Some(idx) = selected {
-                        roulette_ang = -std::f32::consts::FRAC_PI_2
-                            + *idx as f32 * (std::f32::consts::TAU / 10.0);
+                    (_, tgt) => {
+                        smooth_ptr_angle = tgt;
                     }
                 }
             }
@@ -2819,8 +2858,8 @@ fn run_overlay_thread(pair: Arc<(Mutex<Shared>, Condvar)>) {
                     seek_bump: seek_bump_sp.pos,
                     gesture_bloom: bloom_sp.pos,
                     gesture_shake: shake_sp.pos,
-                    roulette_angle: roulette_ang,
-                    roulette_hover: roulette_hover_sp.pos,
+                    roulette_weights,
+                    pointer_angle: smooth_ptr_angle,
                 };
                 unsafe {
                     render_frame(
@@ -2835,6 +2874,8 @@ fn run_overlay_thread(pair: Arc<(Mutex<Shared>, Condvar)>) {
                         &mut out_surface,
                         &mut text_scratch,
                         &mut backdrop,
+                        &mut roulette_cache,
+                        &mut hw_cache,
                     );
                     if !visible {
                         ShowWindow(hwnd, SW_SHOWNOACTIVATE);
@@ -2926,7 +2967,11 @@ fn run_overlay_thread(pair: Arc<(Mutex<Shared>, Condvar)>) {
         }
 
         let elapsed = frame_start.elapsed();
-        let budget = Duration::from_micros(16_666);
+        let budget = if matches!(last_rendered, OverlayContent::Roulette { .. }) {
+            Duration::from_micros(8_333)
+        } else {
+            Duration::from_micros(16_666)
+        };
         if elapsed < budget {
             thread::sleep((budget - elapsed).max(Duration::from_millis(1)));
         }

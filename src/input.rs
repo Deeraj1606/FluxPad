@@ -295,6 +295,7 @@ extern "system" {
     fn GlobalAlloc(flags: u32, bytes: usize) -> Handle;
     fn GlobalLock(mem: Handle) -> *mut u8;
     fn GlobalUnlock(mem: Handle) -> i32;
+    fn GlobalFree(mem: Handle) -> Handle;
 }
 #[link(name = "hid")]
 extern "system" {
@@ -380,6 +381,7 @@ const SWP_FRAMECHANGED: u32 = 0x0020;
 const SW_HIDE: i32 = 0;
 const SW_RESTORE: i32 = 9;
 const EVENT_SYSTEM_FOREGROUND: u32 = 0x0003;
+const EVENT_OBJECT_NAMECHANGE: u32 = 0x800C;
 const WINEVENT_OUTOFCONTEXT: u32 = 0x0000;
 const THREAD_PRIORITY_ABOVE_NORMAL: i32 = 1;
 
@@ -440,6 +442,7 @@ pub enum RawEvent {
         esc: bool,
     },
     ForegroundChanged(crate::win_actions::ForegroundInfo),
+    ResolvePageKey(crate::resolve::ResolvePage),
     DeviceBounds {
         device_id: u64,
         bounds: DeviceBounds,
@@ -1168,7 +1171,15 @@ pub fn format_diagnostics(devices: &[DeviceSummary], raw_ok: bool, hook_ok: bool
 
 pub fn copy_to_clipboard(text: &str) {
     unsafe {
-        if OpenClipboard(0) == 0 {
+        let mut opened = false;
+        for _ in 0..6 {
+            if OpenClipboard(0) != 0 {
+                opened = true;
+                break;
+            }
+            thread::sleep(std::time::Duration::from_millis(10));
+        }
+        if !opened {
             return;
         }
         EmptyClipboard();
@@ -1180,7 +1191,11 @@ pub fn copy_to_clipboard(text: &str) {
             if !ptr.is_null() {
                 std::ptr::copy_nonoverlapping(utf16.as_ptr(), ptr, utf16.len());
                 GlobalUnlock(mem);
-                SetClipboardData(13, mem); // CF_UNICODETEXT
+                if SetClipboardData(13, mem) == 0 {
+                    GlobalFree(mem);
+                }
+            } else {
+                GlobalFree(mem);
             }
         }
         CloseClipboard();
@@ -1198,6 +1213,8 @@ static LAST_ALT: AtomicBool = AtomicBool::new(false);
 static LAST_SHIFT: AtomicBool = AtomicBool::new(false);
 static LAST_CTRL: AtomicBool = AtomicBool::new(false);
 static FREEZE_CURSOR: AtomicBool = AtomicBool::new(false);
+static IN_RESOLVE: AtomicBool = AtomicBool::new(false);
+static LAST_FG_HWND: AtomicIsize = AtomicIsize::new(0);
 static MUTEX_HOLD: AtomicIsize = AtomicIsize::new(0);
 static HOOK_OK: AtomicBool = AtomicBool::new(false);
 static RAW_OK: AtomicBool = AtomicBool::new(false);
@@ -1297,6 +1314,11 @@ fn publish_enumerated_devices() {
 unsafe extern "system" fn kb_hook(code: i32, wparam: usize, lparam: isize) -> isize {
     if code >= 0 && lparam != 0 {
         let info = &*(lparam as *const KbdLlHookStruct);
+        // Ignore our own synthetic SendInput modifier releases / MenuMaskKey events
+        // so they never desync physical Alt/Shift/Ctrl tracking.
+        if (info.flags & 0x10) != 0 {
+            return CallNextHookEx(0, code, wparam, lparam);
+        }
         let vk = info.vk_code;
         if matches!(
             vk,
@@ -1349,6 +1371,17 @@ unsafe extern "system" fn kb_hook(code: i32, wparam: usize, lparam: isize) -> is
                     }
                 }
             }
+        } else if matches!(wparam, WM_KEYDOWN | WM_SYSKEYDOWN)
+            && IN_RESOLVE.load(Ordering::Acquire)
+            && GetAsyncKeyState(0x10) < 0
+            && GetAsyncKeyState(0x11) >= 0
+            && GetAsyncKeyState(0x12) >= 0
+        {
+            if let Some(page) = crate::resolve::ResolvePage::from_shift_digit(vk) {
+                if let Some(tx) = SEND.get() {
+                    let _ = tx.try_send(RawEvent::ResolvePageKey(page));
+                }
+            }
         }
     }
     CallNextHookEx(0, code, wparam, lparam)
@@ -1367,9 +1400,9 @@ unsafe extern "system" fn mouse_hook(code: i32, wparam: usize, lparam: isize) ->
 
 unsafe extern "system" fn foreground_hook(
     _hook: Handle,
-    _event: u32,
+    event: u32,
     hwnd: Handle,
-    _id_obj: i32,
+    id_obj: i32,
     _id_child: i32,
     _tid: u32,
     _time: u32,
@@ -1377,8 +1410,20 @@ unsafe extern "system" fn foreground_hook(
     if hwnd == 0 {
         return;
     }
+    if event == EVENT_OBJECT_NAMECHANGE {
+        // Only listen to top-level window title changes for the active foreground window (OBJID_WINDOW = 0).
+        if id_obj != 0 || hwnd != LAST_FG_HWND.load(Ordering::Acquire) {
+            return;
+        }
+    } else {
+        LAST_FG_HWND.store(hwnd, Ordering::Release);
+    }
     let info = crate::win_actions::foreground_info_for_hwnd(hwnd);
     if !info.exe.is_empty() {
+        IN_RESOLVE.store(
+            info.exe.eq_ignore_ascii_case("resolve.exe"),
+            Ordering::Release,
+        );
         if let Some(tx) = SEND.get() {
             let _ = tx.try_send(RawEvent::ForegroundChanged(info));
         }
@@ -1687,11 +1732,25 @@ pub fn start() -> Result<mpsc::Receiver<RawEvent>, String> {
                 0,
                 WINEVENT_OUTOFCONTEXT,
             );
+            let nhook = SetWinEventHook(
+                EVENT_OBJECT_NAMECHANGE,
+                EVENT_OBJECT_NAMECHANGE,
+                0,
+                foreground_hook,
+                0,
+                0,
+                WINEVENT_OUTOFCONTEXT,
+            );
             add_tray(hwnd);
             // Proactively discover every connected touchpad before the first touch!
             publish_enumerated_devices();
             let init_fg = crate::win_actions::active_foreground_info();
             if !init_fg.exe.is_empty() {
+                LAST_FG_HWND.store(init_fg.hwnd, Ordering::Release);
+                IN_RESOLVE.store(
+                    init_fg.exe.eq_ignore_ascii_case("resolve.exe"),
+                    Ordering::Release,
+                );
                 if let Some(tx) = SEND.get() {
                     let _ = tx.try_send(RawEvent::ForegroundChanged(init_fg));
                 }
@@ -1702,6 +1761,9 @@ pub fn start() -> Result<mpsc::Receiver<RawEvent>, String> {
             while GetMessageW(&mut msg, 0, 0, 0) > 0 {
                 TranslateMessage(&msg);
                 DispatchMessageW(&msg);
+            }
+            if nhook != 0 {
+                UnhookWinEvent(nhook);
             }
             if fhook != 0 {
                 UnhookWinEvent(fhook);
