@@ -1,14 +1,18 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod actions;
+mod automation;
 mod brightness;
 mod core;
 mod engine;
+mod handwriting;
 mod icon;
 mod input;
 mod overlay;
+mod signature;
 mod startup;
 mod ui;
+mod win_actions;
 mod win_theme;
 
 fn run_uninstall() {

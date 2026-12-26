@@ -255,6 +255,28 @@ extern "system" {
     fn DestroyMenu(menu: Handle) -> i32;
     fn FindWindowW(class: *const u16, title: *const u16) -> Handle;
     fn ShowWindow(hwnd: Handle, command: i32) -> i32;
+    fn IsWindowVisible(hwnd: Handle) -> i32;
+    fn GetWindowLongPtrW(hwnd: Handle, index: i32) -> isize;
+    fn SetWindowLongPtrW(hwnd: Handle, index: i32, new_long: isize) -> isize;
+    fn SetWindowPos(
+        hwnd: Handle,
+        after: Handle,
+        x: i32,
+        y: i32,
+        cx: i32,
+        cy: i32,
+        flags: u32,
+    ) -> i32;
+    fn SetWinEventHook(
+        event_min: u32,
+        event_max: u32,
+        hmod: Handle,
+        proc: unsafe extern "system" fn(Handle, u32, Handle, i32, i32, u32, u32),
+        id_process: u32,
+        id_thread: u32,
+        dw_flags: u32,
+    ) -> Handle;
+    fn UnhookWinEvent(hook: Handle) -> i32;
     fn LoadIconW(instance: Handle, name: *const u16) -> Handle;
     fn MonitorFromPoint(pt: PointI, flags: u32) -> Handle;
     fn GetMonitorInfoW(hmonitor: Handle, lpmi: *mut MonitorInfo) -> i32;
@@ -331,17 +353,34 @@ const RIM_TYPEHID: u32 = 2;
 const HIDP_INPUT: i32 = 0;
 const HIDP_STATUS_SUCCESS: i32 = 0x0011_0000;
 const WH_KEYBOARD_LL: i32 = 13;
+const WH_MOUSE_LL: i32 = 14;
+const WM_MOUSEMOVE: usize = 0x0200;
 const WM_KEYDOWN: usize = 0x0100;
 const WM_KEYUP: usize = 0x0101;
 const WM_SYSKEYDOWN: usize = 0x0104;
 const WM_SYSKEYUP: usize = 0x0105;
 const VK_SHIFT: u32 = 0x10;
+const VK_CONTROL: u32 = 0x11;
 const VK_MENU: u32 = 0x12;
 const VK_ESCAPE: u32 = 0x1B;
 const VK_LSHIFT: u32 = 0xA0;
 const VK_RSHIFT: u32 = 0xA1;
+const VK_LCONTROL: u32 = 0xA2;
+const VK_RCONTROL: u32 = 0xA3;
 const VK_LMENU: u32 = 0xA4;
 const VK_RMENU: u32 = 0xA5;
+const GWL_EXSTYLE: i32 = -20;
+const WS_EX_APPWINDOW: isize = 0x0004_0000;
+const WS_EX_TOOLWINDOW: isize = 0x0000_0080;
+const SWP_NOSIZE: u32 = 0x0001;
+const SWP_NOMOVE: u32 = 0x0002;
+const SWP_NOZORDER: u32 = 0x0004;
+const SWP_NOACTIVATE: u32 = 0x0010;
+const SWP_FRAMECHANGED: u32 = 0x0020;
+const SW_HIDE: i32 = 0;
+const SW_RESTORE: i32 = 9;
+const EVENT_SYSTEM_FOREGROUND: u32 = 0x0003;
+const WINEVENT_OUTOFCONTEXT: u32 = 0x0000;
 const THREAD_PRIORITY_ABOVE_NORMAL: i32 = 1;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -388,6 +427,7 @@ pub struct Contact {
     pub time: Instant,
     pub alt: bool,
     pub shift: bool,
+    pub ctrl: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -396,8 +436,10 @@ pub enum RawEvent {
     Modifier {
         alt: bool,
         shift: bool,
+        ctrl: bool,
         esc: bool,
     },
+    ForegroundChanged(crate::win_actions::ForegroundInfo),
     DeviceBounds {
         device_id: u64,
         bounds: DeviceBounds,
@@ -873,6 +915,7 @@ impl Device {
         let d = self.data.as_ptr() as *const c_void;
         let alt = GetAsyncKeyState(0x12) < 0;
         let shift = GetAsyncKeyState(0x10) < 0;
+        let ctrl = GetAsyncKeyState(0x11) < 0;
         let now = Instant::now();
 
         let mut matching_slots = 0usize;
@@ -999,6 +1042,7 @@ impl Device {
                             time: now,
                             alt,
                             shift,
+                            ctrl,
                         });
                     }
                 }
@@ -1014,6 +1058,7 @@ impl Device {
                     time: now,
                     alt,
                     shift,
+                    ctrl,
                 });
             }
         } else {
@@ -1029,6 +1074,7 @@ impl Device {
                     time: now,
                     alt,
                     shift,
+                    ctrl,
                 });
             }
         }
@@ -1150,9 +1196,22 @@ static SHOW: AtomicBool = AtomicBool::new(false);
 static EXIT: AtomicBool = AtomicBool::new(false);
 static LAST_ALT: AtomicBool = AtomicBool::new(false);
 static LAST_SHIFT: AtomicBool = AtomicBool::new(false);
+static LAST_CTRL: AtomicBool = AtomicBool::new(false);
+static FREEZE_CURSOR: AtomicBool = AtomicBool::new(false);
 static MUTEX_HOLD: AtomicIsize = AtomicIsize::new(0);
 static HOOK_OK: AtomicBool = AtomicBool::new(false);
 static RAW_OK: AtomicBool = AtomicBool::new(false);
+
+pub fn set_cursor_freeze(freeze: bool) {
+    FREEZE_CURSOR.store(freeze, Ordering::Release);
+}
+pub fn cursor_pos() -> (i32, i32) {
+    unsafe {
+        let mut pt = PointI { x: 0, y: 0 };
+        GetCursorPos(&mut pt);
+        (pt.x, pt.y)
+    }
+}
 
 pub fn set_root_window(hwnd: isize) {
     ROOT_WINDOW.store(hwnd, Ordering::Release);
@@ -1241,13 +1300,23 @@ unsafe extern "system" fn kb_hook(code: i32, wparam: usize, lparam: isize) -> is
         let vk = info.vk_code;
         if matches!(
             vk,
-            VK_MENU | VK_LMENU | VK_RMENU | VK_SHIFT | VK_LSHIFT | VK_RSHIFT | VK_ESCAPE
+            VK_MENU
+                | VK_LMENU
+                | VK_RMENU
+                | VK_SHIFT
+                | VK_LSHIFT
+                | VK_RSHIFT
+                | VK_CONTROL
+                | VK_LCONTROL
+                | VK_RCONTROL
+                | VK_ESCAPE
         ) {
             let is_down = matches!(wparam, WM_KEYDOWN | WM_SYSKEYDOWN);
             let is_up = matches!(wparam, WM_KEYUP | WM_SYSKEYUP);
             if is_down || is_up {
                 let is_alt_key = matches!(vk, VK_MENU | VK_LMENU | VK_RMENU);
                 let is_shift_key = matches!(vk, VK_SHIFT | VK_LSHIFT | VK_RSHIFT);
+                let is_ctrl_key = matches!(vk, VK_CONTROL | VK_LCONTROL | VK_RCONTROL);
                 let esc = vk == VK_ESCAPE && is_down;
 
                 let alt = if is_alt_key {
@@ -1260,18 +1329,60 @@ unsafe extern "system" fn kb_hook(code: i32, wparam: usize, lparam: isize) -> is
                 } else {
                     GetAsyncKeyState(0x10) < 0
                 };
+                let ctrl = if is_ctrl_key {
+                    is_down || (GetAsyncKeyState(0x11) < 0 && !is_up)
+                } else {
+                    GetAsyncKeyState(0x11) < 0
+                };
 
                 let prev_alt = LAST_ALT.swap(alt, Ordering::AcqRel);
                 let prev_shift = LAST_SHIFT.swap(shift, Ordering::AcqRel);
-                if esc || alt != prev_alt || shift != prev_shift {
+                let prev_ctrl = LAST_CTRL.swap(ctrl, Ordering::AcqRel);
+                if esc || alt != prev_alt || shift != prev_shift || ctrl != prev_ctrl {
                     if let Some(tx) = SEND.get() {
-                        let _ = tx.try_send(RawEvent::Modifier { alt, shift, esc });
+                        let _ = tx.try_send(RawEvent::Modifier {
+                            alt,
+                            shift,
+                            ctrl,
+                            esc,
+                        });
                     }
                 }
             }
         }
     }
     CallNextHookEx(0, code, wparam, lparam)
+}
+
+unsafe extern "system" fn mouse_hook(code: i32, wparam: usize, lparam: isize) -> isize {
+    if code >= 0
+        && wparam == WM_MOUSEMOVE
+        && FREEZE_CURSOR.load(Ordering::Acquire)
+        && GetAsyncKeyState(0x12) < 0
+    {
+        return 1;
+    }
+    CallNextHookEx(0, code, wparam, lparam)
+}
+
+unsafe extern "system" fn foreground_hook(
+    _hook: Handle,
+    _event: u32,
+    hwnd: Handle,
+    _id_obj: i32,
+    _id_child: i32,
+    _tid: u32,
+    _time: u32,
+) {
+    if hwnd == 0 {
+        return;
+    }
+    let info = crate::win_actions::foreground_info_for_hwnd(hwnd);
+    if !info.exe.is_empty() {
+        if let Some(tx) = SEND.get() {
+            let _ = tx.try_send(RawEvent::ForegroundChanged(info));
+        }
+    }
 }
 
 unsafe extern "system" fn wnd(hwnd: Handle, msg: u32, w: usize, l: isize) -> isize {
@@ -1380,6 +1491,7 @@ unsafe extern "system" fn wnd(hwnd: Handle, msg: u32, w: usize, l: isize) -> isi
                                 for s in out.iter().copied() {
                                     LAST_ALT.store(s.alt, Ordering::Release);
                                     LAST_SHIFT.store(s.shift, Ordering::Release);
+                                    LAST_CTRL.store(s.ctrl, Ordering::Release);
                                     let _ = tx.try_send(RawEvent::Touch(s));
                                 }
                             }
@@ -1393,6 +1505,45 @@ unsafe extern "system" fn wnd(hwnd: Handle, msg: u32, w: usize, l: isize) -> isi
     DefWindowProcW(hwnd, msg, w, l)
 }
 
+/// Returns true if the FluxPad Settings window is currently visible.
+pub fn is_root_visible() -> bool {
+    unsafe {
+        let mut hwnd = ROOT_WINDOW.load(Ordering::Acquire);
+        if hwnd == 0 {
+            hwnd = FindWindowW(null(), wide("FluxPad").as_ptr());
+        }
+        hwnd != 0 && IsWindowVisible(hwnd) != 0
+    }
+}
+
+/// Truly removes the FluxPad Settings window from the Windows taskbar & Alt+Tab switcher
+/// while leaving the always-awake engine and system tray icon running seamlessly.
+pub fn hide_root_window() {
+    unsafe {
+        let mut hwnd = ROOT_WINDOW.load(Ordering::Acquire);
+        if hwnd == 0 {
+            hwnd = FindWindowW(null(), wide("FluxPad").as_ptr());
+        }
+        if hwnd != 0 {
+            let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+            let next = (ex & !WS_EX_APPWINDOW) | WS_EX_TOOLWINDOW;
+            if next != ex {
+                SetWindowLongPtrW(hwnd, GWL_EXSTYLE, next);
+                SetWindowPos(
+                    hwnd,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+                );
+            }
+            ShowWindow(hwnd, SW_HIDE);
+        }
+    }
+}
+
 pub fn restore_window() {
     unsafe {
         let mut hwnd = ROOT_WINDOW.load(Ordering::Acquire);
@@ -1400,7 +1551,21 @@ pub fn restore_window() {
             hwnd = FindWindowW(null(), wide("FluxPad").as_ptr());
         }
         if hwnd != 0 {
-            ShowWindow(hwnd, 9);
+            let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+            let next = (ex | WS_EX_APPWINDOW) & !WS_EX_TOOLWINDOW;
+            if next != ex {
+                SetWindowLongPtrW(hwnd, GWL_EXSTYLE, next);
+                SetWindowPos(
+                    hwnd,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_FRAMECHANGED,
+                );
+            }
+            ShowWindow(hwnd, SW_RESTORE);
             SetForegroundWindow(hwnd);
         }
     }
@@ -1512,15 +1677,37 @@ pub fn start() -> Result<mpsc::Receiver<RawEvent>, String> {
             }
             let hook = SetWindowsHookExW(WH_KEYBOARD_LL, kb_hook, instance, 0);
             HOOK_OK.store(hook != 0, Ordering::Release);
+            let mhook = SetWindowsHookExW(WH_MOUSE_LL, mouse_hook, instance, 0);
+            let fhook = SetWinEventHook(
+                EVENT_SYSTEM_FOREGROUND,
+                EVENT_SYSTEM_FOREGROUND,
+                0,
+                foreground_hook,
+                0,
+                0,
+                WINEVENT_OUTOFCONTEXT,
+            );
             add_tray(hwnd);
             // Proactively discover every connected touchpad before the first touch!
             publish_enumerated_devices();
+            let init_fg = crate::win_actions::active_foreground_info();
+            if !init_fg.exe.is_empty() {
+                if let Some(tx) = SEND.get() {
+                    let _ = tx.try_send(RawEvent::ForegroundChanged(init_fg));
+                }
+            }
             let _ = ready.send(Ok(()));
 
             let mut msg: Msg = zeroed();
             while GetMessageW(&mut msg, 0, 0, 0) > 0 {
                 TranslateMessage(&msg);
                 DispatchMessageW(&msg);
+            }
+            if fhook != 0 {
+                UnhookWinEvent(fhook);
+            }
+            if mhook != 0 {
+                UnhookWindowsHookEx(mhook);
             }
             if hook != 0 {
                 UnhookWindowsHookEx(hook);
@@ -1601,8 +1788,20 @@ unsafe fn add_tray(hwnd: Handle) {
     }
 }
 
-pub fn tray_ready() -> bool {
-    TRAY.get().is_some()
+pub fn update_tray_tooltip(tip: &str) {
+    if let Some(hwnd) = TRAY.get() {
+        unsafe {
+            let mut n: NotifyIcon = zeroed();
+            n.size = size_of::<NotifyIcon>() as u32;
+            n.hwnd = *hwnd;
+            n.id = 1;
+            n.flags = 4; // NIF_TIP
+            for (i, c) in tip.encode_utf16().take(127).enumerate() {
+                n.tip[i] = c;
+            }
+            Shell_NotifyIconW(1, &n); // NIM_MODIFY
+        }
+    }
 }
 
 pub fn remove_tray() {

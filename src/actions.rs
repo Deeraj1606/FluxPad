@@ -1,4 +1,7 @@
-use crate::core::{screenshots_dir, Action};
+use crate::{
+    core::{screenshots_dir, Action},
+    signature, win_actions,
+};
 use std::{cell::RefCell, ffi::c_void, fs, ptr::null};
 use windows::{
     core::GUID,
@@ -20,27 +23,33 @@ pub struct ActionOutcome {
     pub ok: bool,
     pub volume: Option<f32>,
     pub muted: Option<bool>,
+    pub mic_muted: Option<bool>,
+    pub battery: Option<(bool, u8)>,
     pub brightness: Option<f32>,
     pub toast: bool,
 }
 
 impl ActionOutcome {
-    fn ok(message: String, toast: bool) -> Self {
+    pub fn ok(message: String, toast: bool) -> Self {
         Self {
             message,
             ok: true,
             volume: None,
             muted: None,
+            mic_muted: None,
+            battery: None,
             brightness: None,
             toast,
         }
     }
-    fn err(message: String) -> Self {
+    pub fn err(message: String) -> Self {
         Self {
             message,
             ok: false,
             volume: None,
             muted: None,
+            mic_muted: None,
+            battery: None,
             brightness: None,
             toast: true,
         }
@@ -55,13 +64,11 @@ impl ComGuard {
     fn ensure() -> Result<Self, String> {
         unsafe {
             let hr = CoInitializeEx(None, COINIT_MULTITHREADED);
-            // S_OK (0) and S_FALSE (1) mean we own a balanced reference.
             if hr.0 == 0 || hr.0 == 1 {
                 Ok(Self {
                     should_uninit: true,
                 })
             } else if hr.0 == -2147417850 {
-                // RPC_E_CHANGED_MODE: COM already initialized on this thread in STA.
                 Ok(Self {
                     should_uninit: false,
                 })
@@ -102,13 +109,11 @@ fn with_audio_endpoint<T>(
 ) -> Result<T, String> {
     ensure_com()?;
     AUDIO_EP.with(|slot| {
-        // Try cached endpoint first.
         if let Some(ep) = slot.borrow().as_ref() {
             if let Ok(v) = f(ep) {
                 return Ok(v);
             }
         }
-        // Re-acquire default endpoint (handles headset plug/unplug or device switch).
         let ep = unsafe {
             let en: IMMDeviceEnumerator =
                 CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)
@@ -161,6 +166,108 @@ pub fn execute_fast(a: Action) -> ActionOutcome {
         Action::Brightness(d) => execute_brightness(Some(d), None),
         Action::BrightnessSet(v) => execute_brightness(None, Some(v)),
         Action::Screenshot => capture_screenshot(),
+        Action::Hotkey { combo, name } => match win_actions::send_hotkey(&combo) {
+            Ok(_) => {
+                let label = if name.trim().is_empty() {
+                    format!("Sent {combo}")
+                } else {
+                    name
+                };
+                ActionOutcome::ok(label, true)
+            }
+            Err(e) => ActionOutcome::err(e),
+        },
+        Action::TypeText { text, .. } => match win_actions::type_unicode_text(&text) {
+            Ok(msg) => ActionOutcome::ok(msg, true),
+            Err(e) => ActionOutcome::err(e),
+        },
+        Action::OpenUrl { url, .. } => match win_actions::open_url(&url) {
+            Ok(msg) => ActionOutcome::ok(msg, true),
+            Err(e) => ActionOutcome::err(e),
+        },
+        Action::ToggleMicMute => match win_actions::toggle_mic_mute() {
+            Ok((muted, msg)) => ActionOutcome {
+                message: msg,
+                ok: true,
+                volume: None,
+                muted: None,
+                mic_muted: Some(muted),
+                battery: None,
+                brightness: None,
+                toast: true,
+            },
+            Err(e) => ActionOutcome::err(e),
+        },
+        Action::SwitchAudioOutput => match win_actions::switch_audio_output() {
+            Ok(msg) => {
+                // Invalidate cached endpoint so next volume swipe targets the new device.
+                AUDIO_EP.with(|slot| *slot.borrow_mut() = None);
+                ActionOutcome::ok(msg, true)
+            }
+            Err(e) => ActionOutcome::err(e),
+        },
+        Action::VirtualDesktop(d) => {
+            let combo = if d < 0 { "Win+Ctrl+Left" } else { "Win+Ctrl+Right" };
+            let _ = win_actions::send_hotkey(combo);
+            ActionOutcome::ok(
+                if d < 0 {
+                    "Previous desktop".into()
+                } else {
+                    "Next desktop".into()
+                },
+                true,
+            )
+        }
+        Action::ZoomStep(n) => match win_actions::scroll_wheel(n, false, true) {
+            Ok(msg) => ActionOutcome::ok(msg, false),
+            Err(e) => ActionOutcome::err(e),
+        },
+        Action::ScrollH(n) => match win_actions::scroll_wheel(n, true, false) {
+            Ok(msg) => ActionOutcome::ok(msg, false),
+            Err(e) => ActionOutcome::err(e),
+        },
+        Action::PasteSignature { name, auto_paste } => {
+            match signature::paste_signature(&name, auto_paste) {
+                Ok(msg) => ActionOutcome::ok(msg, true),
+                Err(e) => ActionOutcome::err(e),
+            }
+        }
+        Action::LockPc => match win_actions::lock_workstation() {
+            Ok(msg) => ActionOutcome::ok(msg, false),
+            Err(e) => ActionOutcome::err(e),
+        },
+        Action::ShowDesktop => {
+            let _ = win_actions::send_hotkey("Win+D");
+            ActionOutcome::ok("Toggled desktop".into(), false)
+        }
+        Action::TaskView => {
+            let _ = win_actions::send_hotkey("Win+Tab");
+            ActionOutcome::ok("Task View".into(), false)
+        }
+        Action::SnipScreen => {
+            let _ = win_actions::send_hotkey("Win+Shift+S");
+            ActionOutcome::ok("Snip screen".into(), true)
+        }
+        Action::ClipboardHistory => {
+            let _ = win_actions::send_hotkey("Win+V");
+            ActionOutcome::ok("Clipboard history".into(), false)
+        }
+        Action::EmojiPicker => {
+            let _ = win_actions::send_hotkey("Win+.");
+            ActionOutcome::ok("Emoji picker".into(), false)
+        }
+        Action::ToggleDarkMode => match win_actions::toggle_windows_dark_mode() {
+            Ok(msg) => ActionOutcome::ok(msg, true),
+            Err(e) => ActionOutcome::err(e),
+        },
+        Action::SnapWindow(dir) => {
+            let _ = win_actions::send_hotkey(dir.hotkey());
+            ActionOutcome::ok(dir.label().into(), false)
+        }
+        // Engine intercepts these higher-level mode actions directly.
+        Action::RunWorkflow { .. } | Action::WriteWords | Action::OpenRoulette | Action::None => {
+            ActionOutcome::ok(String::new(), false)
+        }
     }
 }
 
@@ -178,6 +285,8 @@ pub fn execute_brightness(delta: Option<i32>, absolute: Option<i32>) -> ActionOu
             ok: true,
             volume: None,
             muted: None,
+            mic_muted: None,
+            battery: None,
             brightness: Some((pct as f32 / 100.0).clamp(0.0, 1.0)),
             toast: false,
         };
@@ -195,6 +304,8 @@ pub fn execute_brightness(delta: Option<i32>, absolute: Option<i32>) -> ActionOu
                 ok: true,
                 volume: None,
                 muted: None,
+                mic_muted: None,
+                battery: None,
                 brightness: Some((value / 100.0).clamp(0.0, 1.0)),
                 toast: false,
             }
@@ -227,6 +338,8 @@ fn audio_set(value: i32) -> ActionOutcome {
             ok: true,
             volume: Some(actual),
             muted: Some(muted),
+            mic_muted: None,
+            battery: None,
             brightness: None,
             toast: false,
         },
@@ -255,6 +368,8 @@ fn audio_relative(delta: i32) -> ActionOutcome {
             ok: true,
             volume: Some(actual),
             muted: Some(muted),
+            mic_muted: None,
+            battery: None,
             brightness: None,
             toast: false,
         },
@@ -275,6 +390,8 @@ fn audio_toggle_mute() -> ActionOutcome {
             ok: true,
             volume: Some(level),
             muted: Some(muted),
+            mic_muted: None,
+            battery: None,
             brightness: None,
             toast: true,
         },
@@ -599,7 +716,6 @@ pub fn local_hms() -> String {
     }
 }
 
-/// Opens a native Windows file dialog to pick an executable.
 pub fn open_exe_dialog(owner: isize) -> Option<String> {
     #[repr(C)]
     struct OpenFileNameW {
@@ -650,7 +766,7 @@ pub fn open_exe_dialog(owner: isize) -> Option<String> {
         max_file_title: 0,
         initial_dir: std::ptr::null(),
         title: title.as_ptr(),
-        flags: 0x0008_0000 | 0x0000_1000 | 0x0000_0800, // EXPLORER | FILEMUSTEXIST | PATHMUSTEXIST
+        flags: 0x0008_0000 | 0x0000_1000 | 0x0000_0800,
         file_offset: 0,
         file_extension: 0,
         def_ext: std::ptr::null(),
@@ -695,4 +811,149 @@ pub fn open_path_in_explorer(path: &std::path::Path) {
     unsafe {
         ShellExecuteW(0, op.as_ptr(), p.as_ptr(), null(), null(), 5);
     }
+}
+
+pub fn open_file_dialog(owner: isize, filter: &str, title: &str) -> Option<String> {
+    #[repr(C)]
+    struct OpenFileNameW {
+        struct_size: u32,
+        hwnd_owner: isize,
+        instance: isize,
+        filter: *const u16,
+        custom_filter: *mut u16,
+        max_cust_filter: u32,
+        filter_index: u32,
+        file: *mut u16,
+        max_file: u32,
+        file_title: *mut u16,
+        max_file_title: u32,
+        initial_dir: *const u16,
+        title: *const u16,
+        flags: u32,
+        file_offset: u16,
+        file_extension: u16,
+        def_ext: *const u16,
+        cust_data: isize,
+        hook: usize,
+        template_name: *const u16,
+        pv_reserved: *mut c_void,
+        dw_reserved: u32,
+        flags_ex: u32,
+    }
+    #[link(name = "comdlg32")]
+    extern "system" {
+        fn GetOpenFileNameW(ofn: *mut OpenFileNameW) -> i32;
+    }
+    let f: Vec<u16> = filter.encode_utf16().collect();
+    let t: Vec<u16> = title.encode_utf16().chain(Some(0)).collect();
+    let mut buf = vec![0u16; 1024];
+    let mut ofn = OpenFileNameW {
+        struct_size: std::mem::size_of::<OpenFileNameW>() as u32,
+        hwnd_owner: owner,
+        instance: 0,
+        filter: f.as_ptr(),
+        custom_filter: std::ptr::null_mut(),
+        max_cust_filter: 0,
+        filter_index: 1,
+        file: buf.as_mut_ptr(),
+        max_file: buf.len() as u32,
+        file_title: std::ptr::null_mut(),
+        max_file_title: 0,
+        initial_dir: std::ptr::null(),
+        title: t.as_ptr(),
+        flags: 0x0008_0000 | 0x0000_1000 | 0x0000_0800,
+        file_offset: 0,
+        file_extension: 0,
+        def_ext: std::ptr::null(),
+        cust_data: 0,
+        hook: 0,
+        template_name: std::ptr::null(),
+        pv_reserved: std::ptr::null_mut(),
+        dw_reserved: 0,
+        flags_ex: 0,
+    };
+    unsafe {
+        if GetOpenFileNameW(&mut ofn) != 0 {
+            let end = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+            let s = String::from_utf16_lossy(&buf[..end]);
+            if !s.is_empty() {
+                return Some(s);
+            }
+        }
+    }
+    None
+}
+
+pub fn save_file_dialog(owner: isize, filter: &str, default_name: &str, title: &str) -> Option<String> {
+    #[repr(C)]
+    struct OpenFileNameW {
+        struct_size: u32,
+        hwnd_owner: isize,
+        instance: isize,
+        filter: *const u16,
+        custom_filter: *mut u16,
+        max_cust_filter: u32,
+        filter_index: u32,
+        file: *mut u16,
+        max_file: u32,
+        file_title: *mut u16,
+        max_file_title: u32,
+        initial_dir: *const u16,
+        title: *const u16,
+        flags: u32,
+        file_offset: u16,
+        file_extension: u16,
+        def_ext: *const u16,
+        cust_data: isize,
+        hook: usize,
+        template_name: *const u16,
+        pv_reserved: *mut c_void,
+        dw_reserved: u32,
+        flags_ex: u32,
+    }
+    #[link(name = "comdlg32")]
+    extern "system" {
+        fn GetSaveFileNameW(ofn: *mut OpenFileNameW) -> i32;
+    }
+    let f: Vec<u16> = filter.encode_utf16().collect();
+    let t: Vec<u16> = title.encode_utf16().chain(Some(0)).collect();
+    let mut buf = vec![0u16; 1024];
+    for (i, u) in default_name.encode_utf16().take(buf.len() - 1).enumerate() {
+        buf[i] = u;
+    }
+    let mut ofn = OpenFileNameW {
+        struct_size: std::mem::size_of::<OpenFileNameW>() as u32,
+        hwnd_owner: owner,
+        instance: 0,
+        filter: f.as_ptr(),
+        custom_filter: std::ptr::null_mut(),
+        max_cust_filter: 0,
+        filter_index: 1,
+        file: buf.as_mut_ptr(),
+        max_file: buf.len() as u32,
+        file_title: std::ptr::null_mut(),
+        max_file_title: 0,
+        initial_dir: std::ptr::null(),
+        title: t.as_ptr(),
+        flags: 0x0008_0000 | 0x0000_0002, // EXPLORER | OVERWRITEPROMPT
+        file_offset: 0,
+        file_extension: 0,
+        def_ext: std::ptr::null(),
+        cust_data: 0,
+        hook: 0,
+        template_name: std::ptr::null(),
+        pv_reserved: std::ptr::null_mut(),
+        dw_reserved: 0,
+        flags_ex: 0,
+    };
+    unsafe {
+        if GetSaveFileNameW(&mut ofn) != 0 {
+            let end = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+            let s = String::from_utf16_lossy(&buf[..end]);
+            if !s.is_empty() {
+                return Some(s);
+            }
+        }
+    }
+    None
 }

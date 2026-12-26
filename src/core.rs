@@ -28,6 +28,13 @@ impl Default for Zones {
 }
 
 impl Zones {
+    pub fn sanitize(&mut self) {
+        self.left = self.left.clamp(0.02, 0.80);
+        self.right = self.right.clamp(0.02, (0.92 - self.left).max(0.02));
+        self.top = self.top.clamp(0.02, 0.80);
+        self.bottom = self.bottom.clamp(0.02, (0.92 - self.top).max(0.02));
+    }
+
     pub fn valid(self) -> bool {
         [self.left, self.right, self.top, self.bottom]
             .iter()
@@ -60,6 +67,34 @@ pub enum Zone {
     Centre,
 }
 
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub enum SnapDir {
+    Left,
+    Right,
+    Maximize,
+    Minimize,
+}
+
+impl SnapDir {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Left => "Snap left",
+            Self::Right => "Snap right",
+            Self::Maximize => "Maximize",
+            Self::Minimize => "Minimize",
+        }
+    }
+
+    pub fn hotkey(self) -> &'static str {
+        match self {
+            Self::Left => "Win+Left",
+            Self::Right => "Win+Right",
+            Self::Maximize => "Win+Up",
+            Self::Minimize => "Win+Down",
+        }
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub enum Action {
     Launch { program: String, args: Vec<String> },
@@ -73,6 +108,33 @@ pub enum Action {
     ToggleMute,
     Screenshot,
     Seek(i32),
+    Hotkey { combo: String, name: String },
+    TypeText { text: String, name: String },
+    OpenUrl { url: String, name: String },
+    ToggleMicMute,
+    SwitchAudioOutput,
+    VirtualDesktop(i32),
+    ZoomStep(i32),
+    ScrollH(i32),
+    RunWorkflow { id: String, name: String },
+    PasteSignature { name: String, auto_paste: bool },
+    WriteWords,
+    OpenRoulette,
+    LockPc,
+    ShowDesktop,
+    TaskView,
+    SnipScreen,
+    ClipboardHistory,
+    EmojiPicker,
+    ToggleDarkMode,
+    SnapWindow(SnapDir),
+    None,
+}
+
+impl Default for Action {
+    fn default() -> Self {
+        Self::None
+    }
 }
 
 impl Action {
@@ -83,6 +145,8 @@ impl Action {
                     "Open app".into()
                 } else if program.to_lowercase().contains("antigravity") {
                     "Antigravity".into()
+                } else if program.to_lowercase().contains("resolve") {
+                    "DaVinci Resolve".into()
                 } else {
                     std::path::Path::new(program)
                         .file_stem()
@@ -105,6 +169,66 @@ impl Action {
             Action::Screenshot => "Screenshot".into(),
             Action::Seek(v) if *v >= 0 => format!("Seek +{v}s"),
             Action::Seek(v) => format!("Seek {v}s"),
+            Action::Hotkey { combo, name } => {
+                if !name.trim().is_empty() {
+                    name.trim().to_string()
+                } else if !combo.trim().is_empty() {
+                    combo.trim().to_string()
+                } else {
+                    "Hotkey".into()
+                }
+            }
+            Action::TypeText { text, name } => {
+                if !name.trim().is_empty() {
+                    name.trim().to_string()
+                } else if !text.trim().is_empty() {
+                    text.chars().take(16).collect()
+                } else {
+                    "Type text".into()
+                }
+            }
+            Action::OpenUrl { url, name } => {
+                if !name.trim().is_empty() {
+                    name.trim().to_string()
+                } else if !url.trim().is_empty() {
+                    url.trim().to_string()
+                } else {
+                    "Open URL".into()
+                }
+            }
+            Action::ToggleMicMute => "Mic mute".into(),
+            Action::SwitchAudioOutput => "Audio out".into(),
+            Action::VirtualDesktop(d) if *d < 0 => "Prev desktop".into(),
+            Action::VirtualDesktop(_) => "Next desktop".into(),
+            Action::ZoomStep(n) if *n >= 0 => "Zoom in".into(),
+            Action::ZoomStep(_) => "Zoom out".into(),
+            Action::ScrollH(n) if *n >= 0 => "Scroll right".into(),
+            Action::ScrollH(_) => "Scroll left".into(),
+            Action::RunWorkflow { name, .. } => {
+                if name.trim().is_empty() {
+                    "Workflow".into()
+                } else {
+                    name.trim().to_string()
+                }
+            }
+            Action::PasteSignature { name, .. } => {
+                if name.trim().is_empty() {
+                    "Signature".into()
+                } else {
+                    name.trim().to_string()
+                }
+            }
+            Action::WriteWords => "Write words".into(),
+            Action::OpenRoulette => "Roulette".into(),
+            Action::LockPc => "Lock PC".into(),
+            Action::ShowDesktop => "Desktop".into(),
+            Action::TaskView => "Task View".into(),
+            Action::SnipScreen => "Snip".into(),
+            Action::ClipboardHistory => "Clipboard".into(),
+            Action::EmojiPicker => "Emoji".into(),
+            Action::ToggleDarkMode => "Dark mode".into(),
+            Action::SnapWindow(dir) => dir.label().into(),
+            Action::None => "Empty".into(),
         }
     }
 
@@ -123,6 +247,649 @@ pub struct Template {
     pub points: Vec<Point>,
     pub tolerance: f32,
     pub action: Action,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct RouletteSlot {
+    pub label: String,
+    pub action: Action,
+    pub accent: Option<[u8; 3]>,
+}
+
+impl Default for RouletteSlot {
+    fn default() -> Self {
+        Self {
+            label: String::new(),
+            action: Action::None,
+            accent: None,
+        }
+    }
+}
+
+impl RouletteSlot {
+    pub fn new(label: &str, action: Action) -> Self {
+        Self {
+            label: label.into(),
+            action,
+            accent: None,
+        }
+    }
+
+    pub fn display_label(&self) -> String {
+        if !self.label.trim().is_empty() {
+            self.label.trim().to_string()
+        } else {
+            self.action.label()
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub enum SideMode {
+    Brightness,
+    Volume,
+    TimelineZoom,
+    HorizontalScroll,
+    None,
+}
+
+impl SideMode {
+    pub const ALL: [Self; 5] = [
+        Self::Brightness,
+        Self::Volume,
+        Self::TimelineZoom,
+        Self::HorizontalScroll,
+        Self::None,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Brightness => "Brightness",
+            Self::Volume => "Volume",
+            Self::TimelineZoom => "Timeline zoom",
+            Self::HorizontalScroll => "Horizontal scroll",
+            Self::None => "Disabled",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub enum BottomMode {
+    MediaSeek,
+    FrameStep,
+    JklShuttle,
+    HorizontalScroll,
+    None,
+}
+
+impl BottomMode {
+    pub const ALL: [Self; 5] = [
+        Self::MediaSeek,
+        Self::FrameStep,
+        Self::JklShuttle,
+        Self::HorizontalScroll,
+        Self::None,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::MediaSeek => "Media seek",
+            Self::FrameStep => "Frame step (Left / Right)",
+            Self::JklShuttle => "J / K / L shuttle",
+            Self::HorizontalScroll => "Horizontal scroll",
+            Self::None => "Disabled",
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AppProfile {
+    pub id: String,
+    pub name: String,
+    pub exe_patterns: Vec<String>,
+    pub enabled: bool,
+    pub zones: Zones,
+    pub shortcuts: Vec<Action>,
+    pub roulette: Vec<RouletteSlot>,
+    pub left_mode: SideMode,
+    pub right_mode: SideMode,
+    pub bottom_mode: BottomMode,
+    pub gestures: Vec<Template>,
+}
+
+impl Default for AppProfile {
+    fn default() -> Self {
+        Self::global_default()
+    }
+}
+
+fn hk(name: &str, combo: &str) -> Action {
+    Action::Hotkey {
+        combo: combo.into(),
+        name: name.into(),
+    }
+}
+
+impl AppProfile {
+    pub fn sanitize(&mut self) {
+        self.zones.sanitize();
+        while self.shortcuts.len() < 4 {
+            self.shortcuts.push(Action::None);
+        }
+        self.shortcuts.truncate(4);
+        while self.roulette.len() < 10 {
+            self.roulette.push(RouletteSlot::default());
+        }
+        self.roulette.truncate(10);
+    }
+
+    pub fn is_global(&self) -> bool {
+        self.id == "global" || self.exe_patterns.is_empty()
+    }
+
+    pub fn matches_exe(&self, exe: &str) -> bool {
+        if !self.enabled || self.exe_patterns.is_empty() || exe.trim().is_empty() {
+            return false;
+        }
+        let low = exe.to_ascii_lowercase();
+        self.exe_patterns
+            .iter()
+            .any(|p| !p.trim().is_empty() && low.contains(&p.trim().to_ascii_lowercase()))
+    }
+
+    pub fn shortcuts_array(&self) -> [Action; 4] {
+        [
+            self.shortcuts.first().cloned().unwrap_or(Action::None),
+            self.shortcuts.get(1).cloned().unwrap_or(Action::None),
+            self.shortcuts.get(2).cloned().unwrap_or(Action::None),
+            self.shortcuts.get(3).cloned().unwrap_or(Action::None),
+        ]
+    }
+
+    pub fn roulette_array(&self) -> [RouletteSlot; 10] {
+        std::array::from_fn(|i| self.roulette.get(i).cloned().unwrap_or_default())
+    }
+
+    pub fn global_default() -> Self {
+        let mut launch = Action::Launch {
+            program: String::new(),
+            args: vec![],
+        };
+        if let Some(local) = std::env::var_os("LOCALAPPDATA") {
+            let exe = PathBuf::from(local).join("Programs/antigravity/Antigravity.exe");
+            if exe.exists() {
+                launch = Action::Launch {
+                    program: exe.to_string_lossy().into(),
+                    args: vec![],
+                };
+            }
+        }
+        Self {
+            id: "global".into(),
+            name: "Global (Default)".into(),
+            exe_patterns: vec![],
+            enabled: true,
+            zones: Zones::default(),
+            shortcuts: vec![launch, Action::Pause, Action::ToggleMute, Action::Screenshot],
+            roulette: vec![
+                RouletteSlot::new("Write words", Action::WriteWords),
+                RouletteSlot::new("Mic mute", Action::ToggleMicMute),
+                RouletteSlot::new("Audio out", Action::SwitchAudioOutput),
+                RouletteSlot::new("Snip", Action::SnipScreen),
+                RouletteSlot::new("Clipboard", Action::ClipboardHistory),
+                RouletteSlot::new("Emoji", Action::EmojiPicker),
+                RouletteSlot::new("Dark mode", Action::ToggleDarkMode),
+                RouletteSlot::new("Task View", Action::TaskView),
+                RouletteSlot::new("Desktop", Action::ShowDesktop),
+                RouletteSlot::new("Lock PC", Action::LockPc),
+            ],
+            left_mode: SideMode::Brightness,
+            right_mode: SideMode::Volume,
+            bottom_mode: BottomMode::MediaSeek,
+            gestures: vec![],
+        }
+    }
+
+    pub fn davinci_resolve() -> Self {
+        Self {
+            id: "davinci-resolve".into(),
+            name: "DaVinci Resolve".into(),
+            exe_patterns: vec!["resolve.exe".into()],
+            enabled: true,
+            zones: Zones::default(),
+            shortcuts: vec![
+                hk("Blade", "Ctrl+B"),
+                hk("Undo", "Ctrl+Z"),
+                hk("Marker", "M"),
+                hk("Fit", "Shift+Z"),
+            ],
+            roulette: vec![
+                RouletteSlot::new("Cut", hk("Cut page", "Shift+3")),
+                RouletteSlot::new("Edit", hk("Edit page", "Shift+4")),
+                RouletteSlot::new("Fusion", hk("Fusion page", "Shift+5")),
+                RouletteSlot::new("Color", hk("Color page", "Shift+6")),
+                RouletteSlot::new("Fairlight", hk("Fairlight page", "Shift+7")),
+                RouletteSlot::new("Deliver", hk("Deliver page", "Shift+8")),
+                RouletteSlot::new("Split", hk("Split clip", "Ctrl+B")),
+                RouletteSlot::new("Ripple del", hk("Ripple delete", "Shift+Delete")),
+                RouletteSlot::new("Mark in", hk("Mark in", "I")),
+                RouletteSlot::new("Mark out", hk("Mark out", "O")),
+            ],
+            left_mode: SideMode::TimelineZoom,
+            right_mode: SideMode::Volume,
+            bottom_mode: BottomMode::FrameStep,
+            gestures: vec![],
+        }
+    }
+
+    pub fn premiere_pro() -> Self {
+        Self {
+            id: "premiere-pro".into(),
+            name: "Premiere Pro".into(),
+            exe_patterns: vec!["adobe premiere pro.exe".into()],
+            enabled: true,
+            zones: Zones::default(),
+            shortcuts: vec![
+                hk("Razor", "Ctrl+K"),
+                hk("Select", "V"),
+                hk("Undo", "Ctrl+Z"),
+                hk("Fit", "\\"),
+            ],
+            roulette: vec![
+                RouletteSlot::new("Add edit", hk("Add edit", "Ctrl+K")),
+                RouletteSlot::new("Ripple del", hk("Ripple delete", "Shift+Delete")),
+                RouletteSlot::new("Mark in", hk("Mark in", "I")),
+                RouletteSlot::new("Mark out", hk("Mark out", "O")),
+                RouletteSlot::new("Cut", hk("Cut", "Ctrl+X")),
+                RouletteSlot::new("Play / Pause", hk("Play / Pause", "Space")),
+                RouletteSlot::new("Marker", hk("Add marker", "M")),
+                RouletteSlot::new("Zoom fit", hk("Fit sequence", "\\")),
+                RouletteSlot::new("Export", hk("Export media", "Ctrl+M")),
+                RouletteSlot::new("Save", hk("Save project", "Ctrl+S")),
+            ],
+            left_mode: SideMode::TimelineZoom,
+            right_mode: SideMode::Volume,
+            bottom_mode: BottomMode::FrameStep,
+            gestures: vec![],
+        }
+    }
+
+    pub fn vscode() -> Self {
+        Self {
+            id: "vscode".into(),
+            name: "VS Code".into(),
+            exe_patterns: vec!["code.exe".into()],
+            enabled: true,
+            zones: Zones::default(),
+            shortcuts: vec![
+                hk("Palette", "Ctrl+Shift+P"),
+                hk("Terminal", "Ctrl+`"),
+                hk("Search", "Ctrl+Shift+F"),
+                hk("Sidebar", "Ctrl+B"),
+            ],
+            roulette: vec![
+                RouletteSlot::new("Quick open", hk("Quick open", "Ctrl+P")),
+                RouletteSlot::new("Split", hk("Split editor", "Ctrl+\\")),
+                RouletteSlot::new("Format", hk("Format file", "Shift+Alt+F")),
+                RouletteSlot::new("Comment", hk("Toggle comment", "Ctrl+/")),
+                RouletteSlot::new("Definition", hk("Go to def", "F12")),
+                RouletteSlot::new("Rename", hk("Rename symbol", "F2")),
+                RouletteSlot::new("Problems", hk("Problems", "Ctrl+Shift+M")),
+                RouletteSlot::new("Explorer", hk("Explorer", "Ctrl+Shift+E")),
+                RouletteSlot::new("Run", hk("Start debug", "F5")),
+                RouletteSlot::new("Save", hk("Save file", "Ctrl+S")),
+            ],
+            left_mode: SideMode::Brightness,
+            right_mode: SideMode::Volume,
+            bottom_mode: BottomMode::HorizontalScroll,
+            gestures: vec![],
+        }
+    }
+
+    pub fn browser() -> Self {
+        Self {
+            id: "browser".into(),
+            name: "Web Browser".into(),
+            exe_patterns: vec![
+                "chrome.exe".into(),
+                "msedge.exe".into(),
+                "firefox.exe".into(),
+                "brave.exe".into(),
+                "opera.exe".into(),
+                "arc.exe".into(),
+            ],
+            enabled: true,
+            zones: Zones::default(),
+            shortcuts: vec![
+                hk("New tab", "Ctrl+T"),
+                hk("Reopen", "Ctrl+Shift+T"),
+                hk("Find", "Ctrl+F"),
+                hk("Bookmark", "Ctrl+D"),
+            ],
+            roulette: vec![
+                RouletteSlot::new("Prev tab", hk("Previous tab", "Ctrl+Shift+Tab")),
+                RouletteSlot::new("Next tab", hk("Next tab", "Ctrl+Tab")),
+                RouletteSlot::new("Close tab", hk("Close tab", "Ctrl+W")),
+                RouletteSlot::new("Reload", hk("Reload page", "Ctrl+R")),
+                RouletteSlot::new("Back", hk("Go back", "Alt+Left")),
+                RouletteSlot::new("Forward", hk("Go forward", "Alt+Right")),
+                RouletteSlot::new("Downloads", hk("Downloads", "Ctrl+J")),
+                RouletteSlot::new("History", hk("History", "Ctrl+H")),
+                RouletteSlot::new("Zoom in", hk("Zoom in", "Ctrl+=")),
+                RouletteSlot::new("Reset zoom", hk("Reset zoom", "Ctrl+0")),
+            ],
+            left_mode: SideMode::Brightness,
+            right_mode: SideMode::Volume,
+            bottom_mode: BottomMode::MediaSeek,
+            gestures: vec![],
+        }
+    }
+
+    pub fn builtins() -> Vec<Self> {
+        vec![
+            Self::global_default(),
+            Self::davinci_resolve(),
+            Self::premiere_pro(),
+            Self::vscode(),
+            Self::browser(),
+        ]
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub enum Condition {
+    ActiveAppContains(String),
+    WindowTitleContains(String),
+    MediaIsPlaying,
+    AudioIsMuted,
+    MicIsMuted,
+    VolumeAbove(i32),
+    VolumeBelow(i32),
+    OnBattery,
+    TimeBetween { start_hour: u8, end_hour: u8 },
+    FlagSet(String),
+}
+
+impl Condition {
+    pub fn summary(&self) -> String {
+        match self {
+            Condition::ActiveAppContains(s) => format!("Active app contains \"{s}\""),
+            Condition::WindowTitleContains(s) => format!("Window title contains \"{s}\""),
+            Condition::MediaIsPlaying => "Media is playing".into(),
+            Condition::AudioIsMuted => "Audio is muted".into(),
+            Condition::MicIsMuted => "Microphone is muted".into(),
+            Condition::VolumeAbove(v) => format!("Volume > {v}%"),
+            Condition::VolumeBelow(v) => format!("Volume < {v}%"),
+            Condition::OnBattery => "Running on battery".into(),
+            Condition::TimeBetween {
+                start_hour,
+                end_hour,
+            } => format!("Time between {start_hour:02}:00 and {end_hour:02}:00"),
+            Condition::FlagSet(s) => format!("Flag \"{s}\" is ON"),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub enum WorkflowStep {
+    Do(Action),
+    DelayMs(u64),
+    Notify(String),
+    SetFlag { name: String, value: bool },
+    ToggleFlag(String),
+    If {
+        condition: Condition,
+        then_steps: Vec<WorkflowStep>,
+        else_steps: Vec<WorkflowStep>,
+    },
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct Workflow {
+    pub id: String,
+    pub name: String,
+    pub description: String,
+    pub steps: Vec<WorkflowStep>,
+}
+
+impl Default for Workflow {
+    fn default() -> Self {
+        Self {
+            id: "new-workflow".into(),
+            name: "New workflow".into(),
+            description: String::new(),
+            steps: vec![WorkflowStep::Notify("Workflow completed".into())],
+        }
+    }
+}
+
+impl Workflow {
+    pub fn starters() -> Vec<Self> {
+        vec![
+            Self {
+                id: "focus-mode".into(),
+                name: "Focus mode".into(),
+                description: "Drops volume, toggles a focus flag, and shows a calm toast.".into(),
+                steps: vec![
+                    WorkflowStep::ToggleFlag("focus".into()),
+                    WorkflowStep::If {
+                        condition: Condition::FlagSet("focus".into()),
+                        then_steps: vec![
+                            WorkflowStep::Do(Action::VolumeSet(20)),
+                            WorkflowStep::Notify("Focus mode on · Volume 20%".into()),
+                        ],
+                        else_steps: vec![
+                            WorkflowStep::Do(Action::VolumeSet(60)),
+                            WorkflowStep::Notify("Focus mode off · Volume 60%".into()),
+                        ],
+                    },
+                ],
+            },
+            Self {
+                id: "resolve-cut-mark".into(),
+                name: "Resolve cut & mark".into(),
+                description: "Splits the clip at playhead (Ctrl+B), pauses briefly, and drops a marker (M).".into(),
+                steps: vec![
+                    WorkflowStep::Do(hk("Split clip", "Ctrl+B")),
+                    WorkflowStep::DelayMs(60),
+                    WorkflowStep::Do(hk("Add marker", "M")),
+                    WorkflowStep::Notify("Split & marked".into()),
+                ],
+            },
+            Self {
+                id: "night-comfort".into(),
+                name: "Night comfort".into(),
+                description: "Dims display & softens volume after 20:00; brightens during the day.".into(),
+                steps: vec![WorkflowStep::If {
+                    condition: Condition::TimeBetween {
+                        start_hour: 20,
+                        end_hour: 6,
+                    },
+                    then_steps: vec![
+                        WorkflowStep::Do(Action::BrightnessSet(28)),
+                        WorkflowStep::Do(Action::VolumeSet(22)),
+                        WorkflowStep::Notify("Night comfort applied".into()),
+                    ],
+                    else_steps: vec![
+                        WorkflowStep::Do(Action::BrightnessSet(78)),
+                        WorkflowStep::Notify("Daylight brightness applied".into()),
+                    ],
+                }],
+            },
+            Self {
+                id: "call-ready".into(),
+                name: "Call ready".into(),
+                description: "Toggles microphone mute and ensures speaker volume is audible.".into(),
+                steps: vec![
+                    WorkflowStep::Do(Action::ToggleMicMute),
+                    WorkflowStep::If {
+                        condition: Condition::VolumeBelow(45),
+                        then_steps: vec![WorkflowStep::Do(Action::VolumeSet(55))],
+                        else_steps: vec![],
+                    },
+                ],
+            },
+        ]
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct TextSnippet {
+    pub label: String,
+    pub text: String,
+}
+
+impl TextSnippet {
+    pub fn starters() -> Vec<Self> {
+        vec![
+            Self {
+                label: "Email sign-off".into(),
+                text: "Best regards,".into(),
+            },
+            Self {
+                label: "Quick thanks".into(),
+                text: "Thank you for the update!".into(),
+            },
+            Self {
+                label: "Resolve note".into(),
+                text: "Color grade pass — needs review".into(),
+            },
+        ]
+    }
+}
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub enum AccentTheme {
+    Ocean,
+    Indigo,
+    Emerald,
+    Amber,
+    Rose,
+    Graphite,
+}
+
+impl AccentTheme {
+    pub const ALL: [Self; 6] = [
+        Self::Ocean,
+        Self::Indigo,
+        Self::Emerald,
+        Self::Amber,
+        Self::Rose,
+        Self::Graphite,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Ocean => "Ocean blue",
+            Self::Indigo => "Royal indigo",
+            Self::Emerald => "Mint emerald",
+            Self::Amber => "Studio amber",
+            Self::Rose => "Velvet rose",
+            Self::Graphite => "Graphite",
+        }
+    }
+
+    pub fn rgb(self, dark: bool) -> [u8; 3] {
+        match (self, dark) {
+            (Self::Ocean, true) => [56, 152, 255],
+            (Self::Ocean, false) => [0, 113, 227],
+            (Self::Indigo, true) => [124, 134, 255],
+            (Self::Indigo, false) => [84, 72, 214],
+            (Self::Emerald, true) => [48, 209, 138],
+            (Self::Emerald, false) => [14, 118, 72],
+            (Self::Amber, true) => [255, 180, 56],
+            (Self::Amber, false) => [152, 82, 0],
+            (Self::Rose, true) => [255, 104, 132],
+            (Self::Rose, false) => [196, 32, 66],
+            (Self::Graphite, true) => [190, 194, 204],
+            (Self::Graphite, false) => [72, 76, 86],
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub enum GlassStyle {
+    Regular,
+    Clear,
+    Frosted,
+    Tinted,
+}
+
+impl GlassStyle {
+    pub const ALL: [Self; 4] = [Self::Regular, Self::Clear, Self::Frosted, Self::Tinted];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Regular => "Regular glass",
+            Self::Clear => "Clear lens",
+            Self::Frosted => "Frosted solid",
+            Self::Tinted => "Accent tinted",
+        }
+    }
+
+    pub fn description(self) -> &'static str {
+        match self {
+            Self::Regular => "Balanced translucency with live desktop blur",
+            Self::Clear => "Lighter glass tint over crisp wallpapers and video",
+            Self::Frosted => "Higher opacity matte surface for bright screens",
+            Self::Tinted => "Subtle tint drawn from your chosen accent theme",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub enum UiDensity {
+    Compact,
+    Comfortable,
+    Spacious,
+}
+
+impl UiDensity {
+    pub const ALL: [Self; 3] = [Self::Compact, Self::Comfortable, Self::Spacious];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Compact => "Compact",
+            Self::Comfortable => "Comfortable",
+            Self::Spacious => "Spacious",
+        }
+    }
+
+    pub fn pad(self) -> f32 {
+        match self {
+            Self::Compact => 10.0,
+            Self::Comfortable => 14.0,
+            Self::Spacious => 18.0,
+        }
+    }
+
+    pub fn gap(self) -> f32 {
+        match self {
+            Self::Compact => 7.0,
+            Self::Comfortable => 10.0,
+            Self::Spacious => 14.0,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub enum RouletteTrigger {
+    AltTwoFingers,
+    AltCtrl,
+}
+
+impl RouletteTrigger {
+    pub const ALL: [Self; 2] = [Self::AltTwoFingers, Self::AltCtrl];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::AltTwoFingers => "Alt + 2 fingers in centre",
+            Self::AltCtrl => "Alt + Ctrl + 1 finger",
+        }
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -151,34 +918,36 @@ pub struct Config {
     pub overlay_enabled: bool,
     pub toast_enabled: bool,
     pub overlay_opacity: f32,
+    // --- v2.0 flagship features ---
+    pub auto_switch_profiles: bool,
+    pub profile_toast_enabled: bool,
+    pub profiles: Vec<AppProfile>,
+    pub workflows: Vec<Workflow>,
+    pub snippets: Vec<TextSnippet>,
+    pub roulette_enabled: bool,
+    pub roulette_trigger: RouletteTrigger,
+    pub roulette_radius: f32,
+    pub roulette_show_labels: bool,
+    pub freeze_cursor_on_alt: bool,
+    pub accent_theme: AccentTheme,
+    pub glass_style: GlassStyle,
+    pub ui_density: UiDensity,
+    pub font_scale: f32,
+    pub handwriting_commit_ms: u64,
+    pub handwriting_auto_type: bool,
+    pub handwriting_copy_clipboard: bool,
+    pub active_flags: Vec<String>,
 }
 
 impl Default for Config {
     fn default() -> Self {
-        let mut shortcuts = vec![
-            Action::Launch {
-                program: String::new(),
-                args: vec![],
-            },
-            Action::Pause,
-            Action::ToggleMute,
-            Action::Screenshot,
-        ];
-        if let Some(local) = std::env::var_os("LOCALAPPDATA") {
-            let exe = PathBuf::from(local).join("Programs/antigravity/Antigravity.exe");
-            if exe.exists() {
-                shortcuts[0] = Action::Launch {
-                    program: exe.to_string_lossy().into(),
-                    args: vec![],
-                };
-            }
-        }
+        let global = AppProfile::global_default();
         Self {
             seek_first: 5,
             seek_repeat: 3,
             seek_interval_ms: 480,
             dwell_ms: 65,
-            zones: Zones::default(),
+            zones: global.zones,
             movement: 0.035,
             noise: 0.0015,
             smoothing: 0.45,
@@ -190,12 +959,30 @@ impl Default for Config {
             y_min: 0,
             y_max: 2442,
             auto_bounds: true,
-            shortcuts,
+            shortcuts: global.shortcuts.clone(),
             gestures: vec![],
             enabled: true,
             overlay_enabled: true,
             toast_enabled: true,
             overlay_opacity: 0.90,
+            auto_switch_profiles: true,
+            profile_toast_enabled: true,
+            profiles: AppProfile::builtins(),
+            workflows: Workflow::starters(),
+            snippets: TextSnippet::starters(),
+            roulette_enabled: true,
+            roulette_trigger: RouletteTrigger::AltTwoFingers,
+            roulette_radius: 138.0,
+            roulette_show_labels: true,
+            freeze_cursor_on_alt: false,
+            accent_theme: AccentTheme::Ocean,
+            glass_style: GlassStyle::Regular,
+            ui_density: UiDensity::Comfortable,
+            font_scale: 1.0,
+            handwriting_commit_ms: 1100,
+            handwriting_auto_type: true,
+            handwriting_copy_clipboard: true,
+            active_flags: vec![],
         }
     }
 }
@@ -206,10 +993,7 @@ impl Config {
         self.seek_repeat = self.seek_repeat.clamp(1, 60);
         self.seek_interval_ms = self.seek_interval_ms.clamp(100, 5000);
         self.dwell_ms = self.dwell_ms.clamp(0, 300);
-        self.zones.left = self.zones.left.clamp(0.02, 0.80);
-        self.zones.right = self.zones.right.clamp(0.02, (0.92 - self.zones.left).max(0.02));
-        self.zones.top = self.zones.top.clamp(0.02, 0.80);
-        self.zones.bottom = self.zones.bottom.clamp(0.02, (0.92 - self.zones.top).max(0.02));
+        self.zones.sanitize();
         self.movement = self.movement.clamp(0.01, 0.5);
         self.noise = self.noise.clamp(0.0, 0.049);
         self.smoothing = self.smoothing.clamp(0.05, 1.0);
@@ -217,6 +1001,9 @@ impl Config {
         self.brightness_step = self.brightness_step.clamp(1, 100);
         self.forward_seconds = self.forward_seconds.clamp(1, 600);
         self.overlay_opacity = self.overlay_opacity.clamp(0.45, 1.0);
+        self.roulette_radius = self.roulette_radius.clamp(108.0, 190.0);
+        self.font_scale = self.font_scale.clamp(0.90, 1.25);
+        self.handwriting_commit_ms = self.handwriting_commit_ms.clamp(450, 3000);
         if self.x_max <= self.x_min {
             self.x_max = self.x_min.saturating_add(1);
         }
@@ -227,6 +1014,34 @@ impl Config {
             self.shortcuts.push(Action::Pause);
         }
         self.shortcuts.truncate(4);
+
+        if self.profiles.is_empty() {
+            let mut g = AppProfile::global_default();
+            g.zones = self.zones;
+            g.shortcuts = self.shortcuts.clone();
+            g.gestures = self.gestures.clone();
+            self.profiles = vec![
+                g,
+                AppProfile::davinci_resolve(),
+                AppProfile::premiere_pro(),
+                AppProfile::vscode(),
+                AppProfile::browser(),
+            ];
+        }
+        if !self.profiles.iter().any(|p| p.id == "global") {
+            let mut g = AppProfile::global_default();
+            g.zones = self.zones;
+            g.shortcuts = self.shortcuts.clone();
+            self.profiles.insert(0, g);
+        }
+        for p in &mut self.profiles {
+            p.sanitize();
+        }
+        // Keep legacy mirrors in sync with Global profile.
+        if let Some(g) = self.profiles.iter().find(|p| p.id == "global") {
+            self.zones = g.zones;
+            self.shortcuts = g.shortcuts.clone();
+        }
     }
 
     pub fn valid(&self) -> bool {
@@ -246,6 +1061,7 @@ impl Config {
             && self.overlay_opacity >= 0.45
             && self.overlay_opacity <= 1.0
             && self.shortcuts.len() == 4
+            && !self.profiles.is_empty()
             && (1..=100).contains(&self.volume_step)
             && (1..=100).contains(&self.brightness_step)
             && (1..=600).contains(&self.forward_seconds)
@@ -255,6 +1071,27 @@ impl Config {
                     && g.tolerance <= 1.0
                     && g.points.iter().all(|p| p.x.is_finite() && p.y.is_finite())
             })
+    }
+
+    pub fn match_profile(&self, exe: &str) -> &AppProfile {
+        if self.auto_switch_profiles && !exe.trim().is_empty() {
+            if let Some(p) = self.profiles.iter().find(|p| p.matches_exe(exe)) {
+                return p;
+            }
+        }
+        self.profiles
+            .iter()
+            .find(|p| p.id == "global")
+            .unwrap_or(&self.profiles[0])
+    }
+
+    pub fn global_profile_mut(&mut self) -> &mut AppProfile {
+        let idx = self
+            .profiles
+            .iter()
+            .position(|p| p.id == "global")
+            .unwrap_or(0);
+        &mut self.profiles[idx]
     }
 
     pub fn normalize(&self, x: i32, y: i32) -> Point {
@@ -277,6 +1114,55 @@ impl Config {
             y: ((y as f64 - y_min as f64) / dy).clamp(0.0, 1.0) as f32,
         }
     }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct FluxPadPack {
+    pub version: u32,
+    pub profiles: Vec<AppProfile>,
+    pub workflows: Vec<Workflow>,
+    pub snippets: Vec<TextSnippet>,
+}
+
+pub fn export_pack(cfg: &Config) -> Result<String, String> {
+    let pack = FluxPadPack {
+        version: 2,
+        profiles: cfg.profiles.clone(),
+        workflows: cfg.workflows.clone(),
+        snippets: cfg.snippets.clone(),
+    };
+    serde_json::to_string_pretty(&pack).map_err(|e| e.to_string())
+}
+
+pub fn import_pack(raw: &str, cfg: &mut Config) -> Result<(usize, usize), String> {
+    let pack: FluxPadPack =
+        serde_json::from_str(raw).map_err(|e| format!("Invalid .fluxpad file: {e}"))?;
+    let mut prof_count = 0usize;
+    for mut p in pack.profiles {
+        p.sanitize();
+        if let Some(existing) = cfg.profiles.iter_mut().find(|e| e.id == p.id) {
+            *existing = p;
+        } else {
+            cfg.profiles.push(p);
+        }
+        prof_count += 1;
+    }
+    let mut wf_count = 0usize;
+    for w in pack.workflows {
+        if let Some(existing) = cfg.workflows.iter_mut().find(|e| e.id == w.id) {
+            *existing = w;
+        } else {
+            cfg.workflows.push(w);
+        }
+        wf_count += 1;
+    }
+    for s in pack.snippets {
+        if !cfg.snippets.iter().any(|e| e.label == s.label) {
+            cfg.snippets.push(s);
+        }
+    }
+    cfg.sanitize();
+    Ok((prof_count, wf_count))
 }
 
 fn default_true() -> bool {
@@ -306,13 +1192,23 @@ pub fn load_config() -> Config {
     let primary = settings_path();
     if let Ok(raw) = std::fs::read_to_string(&primary) {
         if let Ok(mut cfg) = serde_json::from_str::<Config>(&raw) {
+            let had_profiles = !cfg.profiles.is_empty();
             cfg.sanitize();
+            // Upgrade v1.x settings cleanly: preserve user's custom top dock & zones inside Global!
+            if !had_profiles {
+                let mut g = cfg.global_profile_mut().clone();
+                g.zones = cfg.zones;
+                g.shortcuts = cfg.shortcuts.clone();
+                g.gestures = cfg.gestures.clone();
+                if let Some(slot) = cfg.profiles.iter_mut().find(|p| p.id == "global") {
+                    *slot = g;
+                }
+            }
             if cfg.valid() {
                 return cfg;
             }
         }
     }
-    // Migrate from legacy AltTrackpadRust settings once if present.
     let legacy = legacy_settings_path();
     if let Ok(raw) = std::fs::read_to_string(&legacy) {
         if let Ok(mut cfg) = serde_json::from_str::<Config>(&raw) {
@@ -351,7 +1247,6 @@ fn is_closed(points: &[Point]) -> bool {
     distance(points[0], points[points.len() - 1]) < 0.65
 }
 
-// Resample by arc length, preserve orientation, normalize translation and scale.
 pub fn normalize_stroke(points: &[Point]) -> Option<Vec<Point>> {
     if points.len() < 3 {
         return None;
@@ -548,6 +1443,21 @@ mod tests {
         assert!(cfg.valid());
         assert_eq!(cfg.dwell_ms, 65);
         assert!(cfg.overlay_enabled);
-        assert_eq!(cfg.zones.left, 0.15);
+        assert_eq!(cfg.profiles.len(), 5);
+        assert_eq!(cfg.match_profile("Resolve.exe").name, "DaVinci Resolve");
+        assert_eq!(cfg.match_profile("unknown.exe").name, "Global (Default)");
+    }
+
+    #[test]
+    fn profile_and_pack_roundtrip() {
+        let cfg = Config::default();
+        assert_eq!(cfg.match_profile("Resolve.exe").roulette.len(), 10);
+        assert_eq!(cfg.match_profile("Code.exe").name, "VS Code");
+        assert_eq!(cfg.match_profile("chrome.exe").name, "Web Browser");
+        let pack = export_pack(&cfg).unwrap();
+        let mut dst = Config::default();
+        let (pc, wc) = import_pack(&pack, &mut dst).unwrap();
+        assert_eq!(pc, cfg.profiles.len());
+        assert_eq!(wc, cfg.workflows.len());
     }
 }

@@ -7,7 +7,7 @@
 //! - Sleeps at 0% CPU on a Condvar when hidden or fully settled.
 
 use crate::{
-    core::{Action, Point},
+    core::{Action, GlassStyle, Point, RouletteSlot},
     win_theme::{self, SystemPrefs},
 };
 use std::{
@@ -27,24 +27,66 @@ pub enum OverlayContent {
         shortcuts: [Action; 4],
         muted: Option<bool>,
     },
+    Roulette {
+        slots: [RouletteSlot; 10],
+        selected: Option<usize>,
+        radius: f32,
+        show_labels: bool,
+        anchor: (i32, i32),
+        profile_name: String,
+    },
     Level {
         brightness: bool,
         value: f32,
         muted: bool,
+        custom_label: Option<String>,
     },
     Seek {
         direction: i32,
         total_seconds: i32,
+        custom_text: Option<String>,
     },
     Gesture {
         points: Vec<Point>,
         matched: Option<String>,
         failed: bool,
     },
+    Handwriting {
+        strokes: Vec<Vec<Point>>,
+        active: Vec<Point>,
+        recognized: String,
+        progress: f32,
+    },
+    ProfileBadge {
+        name: String,
+    },
     Toast {
         text: String,
         is_error: bool,
     },
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct OverlayStyleConfig {
+    pub accent_rgb: [u8; 3],
+    pub style: GlassStyle,
+}
+
+impl Default for OverlayStyleConfig {
+    fn default() -> Self {
+        Self {
+            accent_rgb: [56, 152, 255],
+            style: GlassStyle::Regular,
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+struct ToastRequest {
+    text: String,
+    is_error: bool,
+    expires_at: Instant,
+    seq: u64,
 }
 
 #[derive(Clone, Debug)]
@@ -54,10 +96,12 @@ struct OverlayRequest {
     enabled: bool,
     expires_at: Option<Instant>,
     seq: u64,
+    style: OverlayStyleConfig,
 }
 
 struct Shared {
     req: OverlayRequest,
+    toast: Option<ToastRequest>,
 }
 
 static STATE: OnceLock<Arc<(Mutex<Shared>, Condvar)>> = OnceLock::new();
@@ -72,7 +116,9 @@ fn state() -> &'static Arc<(Mutex<Shared>, Condvar)> {
                     enabled: true,
                     expires_at: None,
                     seq: 0,
+                    style: OverlayStyleConfig::default(),
                 },
+                toast: None,
             }),
             Condvar::new(),
         ));
@@ -89,15 +135,44 @@ pub fn init() {
     let _ = state();
 }
 
+pub fn set_style(accent_rgb: [u8; 3], style: GlassStyle) {
+    let pair = state();
+    let mut guard = pair.0.lock().unwrap();
+    guard.req.style = OverlayStyleConfig { accent_rgb, style };
+    guard.req.seq = guard.req.seq.wrapping_add(1);
+    pair.1.notify_all();
+}
+
 pub fn show(content: OverlayContent, opacity: f32, enabled: bool, duration: Option<Duration>) {
     let pair = state();
     let mut guard = pair.0.lock().unwrap();
+    if let OverlayContent::Toast { text, is_error } = content {
+        let exp = Instant::now() + duration.unwrap_or(Duration::from_millis(1500));
+        let next_seq = guard.toast.as_ref().map(|t| t.seq).unwrap_or(0).wrapping_add(1);
+        guard.toast = Some(ToastRequest {
+            text,
+            is_error,
+            expires_at: exp,
+            seq: next_seq,
+        });
+        pair.1.notify_all();
+        return;
+    }
     guard.req.content = content;
     guard.req.opacity = opacity.clamp(0.45, 1.0);
     guard.req.enabled = enabled;
     guard.req.expires_at = duration.map(|d| Instant::now() + d);
     guard.req.seq = guard.req.seq.wrapping_add(1);
     pair.1.notify_all();
+}
+
+pub fn show_toast(text: String, is_error: bool, opacity: f32, duration: Duration) {
+    show(
+        OverlayContent::Toast { text, is_error },
+        opacity,
+        true,
+        Some(duration),
+    );
 }
 
 pub fn hide() {
@@ -662,20 +737,72 @@ struct GlassTheme {
 }
 
 impl GlassTheme {
-    fn from_dark(dark: bool) -> Self {
+    fn from_style(dark: bool, style_cfg: OverlayStyleConfig, has_blur: bool) -> Self {
+        let [ar, ag, ab] = style_cfg.accent_rgb;
+        let accent = Color::rgba(ar, ag, ab, 1.0);
+        let accent_light = if dark {
+            Color::rgba(
+                ar.saturating_add(48),
+                ag.saturating_add(44),
+                ab.saturating_add(40),
+                1.0,
+            )
+        } else {
+            accent
+        };
+        let (mut gt, mut gb, mut min_a) = if dark {
+            (
+                (32.0 / 255.0, 32.0 / 255.0, 36.0 / 255.0),
+                (20.0 / 255.0, 20.0 / 255.0, 24.0 / 255.0),
+                0.78f32,
+            )
+        } else {
+            (
+                (252.0 / 255.0, 252.0 / 255.0, 255.0 / 255.0),
+                (238.0 / 255.0, 238.0 / 255.0, 244.0 / 255.0),
+                0.80f32,
+            )
+        };
+        match style_cfg.style {
+            GlassStyle::Regular => {}
+            GlassStyle::Clear => {
+                if has_blur {
+                    min_a = if dark { 0.64 } else { 0.68 };
+                }
+            }
+            GlassStyle::Frosted => {
+                min_a = if dark { 0.90 } else { 0.92 };
+            }
+            GlassStyle::Tinted => {
+                let mix = if dark { 0.14 } else { 0.10 };
+                let arf = ar as f32 / 255.0;
+                let agf = ag as f32 / 255.0;
+                let abf = ab as f32 / 255.0;
+                gt = (
+                    gt.0 * (1.0 - mix) + arf * mix,
+                    gt.1 * (1.0 - mix) + agf * mix,
+                    gt.2 * (1.0 - mix) + abf * mix,
+                );
+                gb = (
+                    gb.0 * (1.0 - mix) + arf * mix,
+                    gb.1 * (1.0 - mix) + agf * mix,
+                    gb.2 * (1.0 - mix) + abf * mix,
+                );
+            }
+        }
         if dark {
             Self {
                 dark: true,
-                glass_top: (32.0 / 255.0, 32.0 / 255.0, 36.0 / 255.0),
-                glass_bot: (20.0 / 255.0, 20.0 / 255.0, 24.0 / 255.0),
-                min_alpha: 0.78, // >= 7.62:1 primary contrast even over pure #FFFFFF
+                glass_top: gt,
+                glass_bot: gb,
+                min_alpha: min_a,
                 label_primary: Color::rgba(245, 245, 247, 1.0),
-                label_secondary: Color::rgba(199, 199, 206, 0.94),
-                accent: Color::rgba(9, 116, 223, 1.0),
-                accent_light: Color::rgba(92, 184, 255, 1.0),
+                label_secondary: Color::rgba(202, 204, 212, 0.94),
+                accent,
+                accent_light,
                 bright_top: Color::rgba(255, 214, 10, 1.0),
                 bright_bot: Color::rgba(245, 166, 35, 1.0),
-                seek: Color::rgba(167, 168, 255, 1.0),
+                seek: accent_light,
                 success: Color::rgba(48, 209, 88, 1.0),
                 danger: Color::rgba(255, 105, 97, 1.0),
                 lens_fill: Color::rgba(255, 255, 255, 0.14),
@@ -685,20 +812,20 @@ impl GlassTheme {
         } else {
             Self {
                 dark: false,
-                glass_top: (252.0 / 255.0, 252.0 / 255.0, 255.0 / 255.0),
-                glass_bot: (238.0 / 255.0, 238.0 / 255.0, 244.0 / 255.0),
-                min_alpha: 0.80, // >= 9.87:1 primary contrast even over pure #000000
+                glass_top: gt,
+                glass_bot: gb,
+                min_alpha: min_a,
                 label_primary: Color::rgba(29, 29, 31, 1.0),
-                label_secondary: Color::rgba(74, 74, 80, 0.95),
-                accent: Color::rgba(0, 113, 236, 1.0),
-                accent_light: Color::rgba(0, 98, 206, 1.0),
+                label_secondary: Color::rgba(74, 74, 82, 0.95),
+                accent,
+                accent_light,
                 bright_top: Color::rgba(255, 198, 35, 1.0),
                 bright_bot: Color::rgba(245, 158, 11, 1.0),
-                seek: Color::rgba(75, 62, 196, 1.0),
+                seek: accent,
                 success: Color::rgba(27, 122, 55, 1.0),
                 danger: Color::rgba(196, 36, 28, 1.0),
                 lens_fill: Color::rgba(255, 255, 255, 0.72),
-                lens_rim: Color::rgba(0, 0, 0, 0.08),
+                lens_rim: Color::rgba(0, 0, 0, 0.09),
                 track_well: Color::rgba(0, 0, 0, 0.09),
             }
         }
@@ -1167,6 +1294,59 @@ impl Canvas {
                 let dir = if *v < 0 { -1.0 } else { 1.0 };
                 self.draw_seek_arrows(cx, cy, sz, dir, 1.0, 1.0, c);
             }
+            Action::Hotkey { .. } => {
+                self.stroke_rr(
+                    cx - sz * 0.48,
+                    cy - sz * 0.34,
+                    cx + sz * 0.48,
+                    cy + sz * 0.34,
+                    sz * 0.14,
+                    sw,
+                    c,
+                );
+                self.line(cx - sz * 0.24, cy - sz * 0.06, cx + sz * 0.24, cy - sz * 0.06, sw * 0.85, c);
+                self.line(cx - sz * 0.16, cy + sz * 0.14, cx + sz * 0.16, cy + sz * 0.14, sw * 0.85, c);
+            }
+            Action::ToggleMicMute => {
+                self.stroke_rr(cx - sz * 0.18, cy - sz * 0.46, cx + sz * 0.18, cy + sz * 0.08, sz * 0.18, sw, c);
+                self.line(cx, cy + sz * 0.26, cx, cy + sz * 0.46, sw, c);
+                self.line(cx - sz * 0.22, cy + sz * 0.46, cx + sz * 0.22, cy + sz * 0.46, sw, c);
+            }
+            Action::PasteSignature { .. } | Action::WriteWords => {
+                self.line(cx - sz * 0.38, cy + sz * 0.36, cx + sz * 0.32, cy - sz * 0.36, sw, c);
+                self.line(cx - sz * 0.42, cy + sz * 0.40, cx - sz * 0.18, cy + sz * 0.34, sw * 0.9, c);
+                self.line(cx + sz * 0.12, cy + sz * 0.40, cx + sz * 0.46, cy + sz * 0.40, sw * 0.75, c);
+            }
+            Action::ZoomStep(_) | Action::ScrollH(_) => {
+                self.circle_stroke(cx - sz * 0.08, cy - sz * 0.08, sz * 0.30, sw, c);
+                self.line(cx + sz * 0.14, cy + sz * 0.14, cx + sz * 0.42, cy + sz * 0.42, sw, c);
+            }
+            Action::RunWorkflow { .. } => {
+                let (x1, y1) = q(-0.20, -0.52);
+                let (x2, y2) = q(-0.42, 0.05);
+                let (x3, y3) = q(0.06, 0.05);
+                let (x4, y4) = q(-0.14, 0.56);
+                let (x5, y5) = q(0.42, -0.10);
+                let (x6, y6) = q(0.04, -0.10);
+                self.line(x1, y1, x2, y2, sw, c);
+                self.line(x2, y2, x3, y3, sw, c);
+                self.line(x3, y3, x4, y4, sw, c);
+                self.line(x4, y4, x5, y5, sw, c);
+                self.line(x5, y5, x6, y6, sw, c);
+                self.line(x6, y6, x1, y1, sw, c);
+            }
+            Action::OpenRoulette => {
+                self.circle_stroke(cx, cy, sz * 0.42, sw, c);
+                self.circle(cx, cy, sz * 0.13, c);
+            }
+            _ => {
+                // Clean subtle diamond glyph for utility actions
+                let r = sz * 0.36;
+                self.line(cx, cy - r, cx + r, cy, sw, c);
+                self.line(cx + r, cy, cx, cy + r, sw, c);
+                self.line(cx, cy + r, cx - r, cy, sw, c);
+                self.line(cx - r, cy, cx, cy - r, sw, c);
+            }
         }
     }
 
@@ -1404,7 +1584,123 @@ struct RenderAnim {
     seek_bump: f32,
     gesture_bloom: f32,
     gesture_shake: f32,
-    toast_pop: f32,
+    roulette_angle: f32,
+    roulette_hover: f32,
+}
+
+fn circular_angle_diff(from: f32, to: f32) -> f32 {
+    let mut d = (to - from) % std::f32::consts::TAU;
+    if d > std::f32::consts::PI {
+        d -= std::f32::consts::TAU;
+    } else if d < -std::f32::consts::PI {
+        d += std::f32::consts::TAU;
+    }
+    d
+}
+
+fn truncate_chars(s: &str, max: usize) -> String {
+    let count = s.chars().count();
+    if count <= max {
+        s.to_string()
+    } else {
+        let mut out: String = s.chars().take(max.saturating_sub(1)).collect();
+        out.push('…');
+        out
+    }
+}
+
+unsafe fn render_toast_frame(
+    toast_hwnd: Handle,
+    toast: &ToastRequest,
+    opacity: f32,
+    prefs: SystemPrefs,
+    style_cfg: OverlayStyleConfig,
+    enter: f32,
+    pop: f32,
+    scale: f32,
+    can_capture_backdrop: bool,
+    out_surface: &mut CachedSurface,
+    text_scratch: &mut CachedSurface,
+    backdrop: &mut BackdropCache,
+) {
+    let use_blur =
+        prefs.transparency && can_capture_backdrop && !matches!(style_cfg.style, GlassStyle::Frosted);
+    let theme = GlassTheme::from_style(prefs.dark, style_cfg, use_blur);
+    let (mx, my, mw, mh) = crate::input::active_monitor_rect();
+    let s = |v: f32| v * scale;
+    let slide = if prefs.animations {
+        (1.0 - enter.clamp(0.0, 1.0)) * s(10.0)
+    } else {
+        0.0
+    };
+    let est_text_w = (toast.text.chars().count() as f32 * 7.6 + 56.0).clamp(156.0, 420.0);
+    let body_w = s(est_text_w);
+    let body_h = s(46.0);
+    let pad = s(28.0);
+    let cw = (body_w + pad * 2.0).round() as usize;
+    let ch = (body_h + pad * 2.0).round() as usize;
+    let px = mx + (mw - cw as i32) / 2;
+    let py = my + mh - s(36.0) as i32 - body_h as i32 - pad as i32 + slide as i32;
+
+    if use_blur {
+        backdrop.capture_and_blur(px, py, cw, ch);
+    }
+    let bd = if use_blur && !backdrop.rgb.is_empty() {
+        Some(&*backdrop)
+    } else {
+        None
+    };
+
+    let mut c = Canvas::new(cw, ch);
+    let bx0 = pad;
+    let by0 = pad;
+    let bx1 = bx0 + body_w;
+    let by1 = by0 + body_h;
+    c.liquid_glass(bx0, by0, bx1, by1, body_h * 0.5, opacity, theme, bd, scale);
+
+    let badge_col = if toast.is_error {
+        theme.danger
+    } else {
+        theme.success
+    };
+    let p = pop.clamp(0.35, 1.15);
+    let icx = bx0 + s(24.0);
+    let icy = by0 + body_h * 0.5;
+    c.circle(icx, icy, s(10.5) * p, badge_col.with_alpha(0.18));
+    if toast.is_error {
+        c.line(icx, icy - s(4.5) * p, icx, icy + s(1.0) * p, s(1.9), badge_col);
+        c.circle(icx, icy + s(4.2) * p, s(1.2), badge_col);
+    } else {
+        c.line(
+            icx - s(4.2) * p,
+            icy + s(0.2) * p,
+            icx - s(1.2) * p,
+            icy + s(3.4) * p,
+            s(1.9),
+            badge_col,
+        );
+        c.line(
+            icx - s(1.2) * p,
+            icy + s(3.4) * p,
+            icx + s(4.6) * p,
+            icy - s(3.2) * p,
+            s(1.9),
+            badge_col,
+        );
+    }
+    c.draw_text(
+        &toast.text,
+        (bx0 + s(42.0)) as i32,
+        by0 as i32,
+        (body_w - s(56.0)) as i32,
+        body_h as i32,
+        s(13.0).round() as i32,
+        500,
+        theme.label_primary,
+        false,
+        text_scratch,
+    );
+    c.present(toast_hwnd, px, py, enter.clamp(0.0, 1.0), out_surface);
 }
 
 unsafe fn render_frame(
@@ -1412,6 +1708,7 @@ unsafe fn render_frame(
     content: &OverlayContent,
     opacity: f32,
     prefs: SystemPrefs,
+    style_cfg: OverlayStyleConfig,
     anim: &RenderAnim,
     scale: f32,
     can_capture_backdrop: bool,
@@ -1419,7 +1716,9 @@ unsafe fn render_frame(
     text_scratch: &mut CachedSurface,
     backdrop: &mut BackdropCache,
 ) {
-    let theme = GlassTheme::from_dark(prefs.dark);
+    let use_blur =
+        prefs.transparency && can_capture_backdrop && !matches!(style_cfg.style, GlassStyle::Frosted);
+    let theme = GlassTheme::from_style(prefs.dark, style_cfg, use_blur);
     let (mx, my, mw, mh) = crate::input::active_monitor_rect();
     let s = |v: f32| v * scale;
     let enter = anim.enter.clamp(0.0, 1.0);
@@ -1430,7 +1729,6 @@ unsafe fn render_frame(
     } else {
         0.0
     };
-    let use_blur = prefs.transparency && can_capture_backdrop;
 
     match content {
         OverlayContent::Hidden => {}
@@ -1526,10 +1824,251 @@ unsafe fn render_frame(
 
             c.present(hwnd, px, py, alpha, out_surface);
         }
+        OverlayContent::Roulette {
+            slots,
+            selected,
+            radius,
+            show_labels,
+            anchor,
+            profile_name,
+        } => {
+            let pop_scale = if prefs.animations {
+                0.86 + 0.14 * enter
+            } else {
+                1.0
+            };
+            let outer_r = s(radius.clamp(108.0, 190.0)) * pop_scale;
+            let inner_r = outer_r * 0.37;
+            let pad = s(30.0);
+            let diam = outer_r * 2.0;
+            let cw = (diam + pad * 2.0).round() as usize;
+            let ch = cw;
+
+            // Keep circular wheel fully inside the active monitor work area.
+            let min_x = mx + s(8.0) as i32;
+            let max_x = mx + mw - cw as i32 - s(8.0) as i32;
+            let min_y = my + s(8.0) as i32;
+            let max_y = my + mh - ch as i32 - s(8.0) as i32;
+            let px = (anchor.0 - cw as i32 / 2).clamp(min_x.min(max_x), max_x.max(min_x));
+            let py = (anchor.1 - ch as i32 / 2).clamp(min_y.min(max_y), max_y.max(min_y));
+
+            if use_blur {
+                backdrop.capture_and_blur(px, py, cw, ch);
+            }
+            let bd = if use_blur && !backdrop.rgb.is_empty() {
+                Some(&*backdrop)
+            } else {
+                None
+            };
+
+            let mut c = Canvas::new(cw, ch);
+            let cx = cw as f32 * 0.5;
+            let cy = ch as f32 * 0.5;
+            // Pure circular Liquid Glass outer disc (rr_sdf with r = outer_r).
+            c.liquid_glass(
+                cx - outer_r,
+                cy - outer_r,
+                cx + outer_r,
+                cy + outer_r,
+                outer_r,
+                opacity,
+                theme,
+                bd,
+                scale,
+            );
+
+            // Spring-gliding 36° wedge highlight ring between inner_r and outer_r - 5px.
+            let sector = std::f32::consts::TAU / 10.0;
+            let half_sector = sector * 0.5;
+            let sel_vis = anim.roulette_hover.clamp(0.0, 1.0);
+            if sel_vis > 0.01 {
+                let r_in_hi = inner_r + s(4.0);
+                let r_out_hi = outer_r - s(6.0);
+                let ix0 = (cx - outer_r - 2.0).max(0.0) as usize;
+                let iy0 = (cy - outer_r - 2.0).max(0.0) as usize;
+                let ix1 = (cx + outer_r + 2.0).ceil().min(cw as f32) as usize;
+                let iy1 = (cy + outer_r + 2.0).ceil().min(ch as f32) as usize;
+                let hi_col = if theme.dark {
+                    theme.accent.with_alpha(0.32 * sel_vis)
+                } else {
+                    theme.accent.with_alpha(0.18 * sel_vis)
+                };
+                let rim_col = if theme.dark {
+                    theme.accent_light.with_alpha(0.75 * sel_vis)
+                } else {
+                    theme.accent.with_alpha(0.65 * sel_vis)
+                };
+                for y in iy0..iy1 {
+                    let dy = y as f32 + 0.5 - cy;
+                    for x in ix0..ix1 {
+                        let dx = x as f32 + 0.5 - cx;
+                        let rad = dx.hypot(dy);
+                        if rad < r_in_hi - 2.0 || rad > r_out_hi + 2.0 {
+                            continue;
+                        }
+                        let ang = dy.atan2(dx);
+                        let da = circular_angle_diff(anim.roulette_angle, ang).abs();
+                        if da > half_sector + 0.05 {
+                            continue;
+                        }
+                        let d_rad_in = r_in_hi - rad;
+                        let d_rad_out = rad - r_out_hi;
+                        let d_ang = (da - half_sector) * rad;
+                        let sd = d_rad_in.max(d_rad_out).max(d_ang);
+                        let cov = Canvas::smooth_cov(sd);
+                        if cov > 0.002 {
+                            c.blend_px(x, y, hi_col.r, hi_col.g, hi_col.b, cov * hi_col.a);
+                            let rim_d = (rad - r_out_hi + s(1.2)).abs() - s(1.2);
+                            let rim_cov = Canvas::smooth_cov(rim_d) * cov;
+                            if rim_cov > 0.01 {
+                                c.blend_px(x, y, rim_col.r, rim_col.g, rim_col.b, rim_cov * rim_col.a);
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Subtle radial divider hairlines separating the 10 wedges.
+            let div_col = if theme.dark {
+                Color::rgba(255, 255, 255, 0.11)
+            } else {
+                Color::rgba(0, 0, 0, 0.08)
+            };
+            for i in 0..10 {
+                let a = -std::f32::consts::FRAC_PI_2 - half_sector + i as f32 * sector;
+                let r0 = inner_r + s(4.0);
+                let r1 = outer_r - s(6.0);
+                c.line(
+                    cx + a.cos() * r0,
+                    cy + a.sin() * r0,
+                    cx + a.cos() * r1,
+                    cy + a.sin() * r1,
+                    s(0.9),
+                    div_col,
+                );
+            }
+
+            // Wedge labels & crisp icons at mid radius.
+            let r_mid = (inner_r + outer_r) * 0.50;
+            for (i, slot) in slots.iter().enumerate() {
+                let ang = -std::f32::consts::FRAC_PI_2 + i as f32 * sector;
+                let sx = cx + ang.cos() * r_mid;
+                let sy = cy + ang.sin() * r_mid;
+                let is_sel = *selected == Some(i);
+                let glyph_col = if is_sel {
+                    if theme.dark {
+                        theme.label_primary
+                    } else {
+                        theme.accent
+                    }
+                } else {
+                    theme.label_secondary
+                };
+                if *show_labels {
+                    c.draw_icon(sx, sy - s(9.0), s(16.0), &slot.action, false, glyph_col);
+                    let lbl = truncate_chars(&slot.display_label(), 10);
+                    c.draw_text(
+                        &lbl,
+                        (sx - s(32.0)) as i32,
+                        (sy + s(2.0)) as i32,
+                        s(64.0) as i32,
+                        s(18.0) as i32,
+                        s(10.5).round().max(10.0) as i32,
+                        if is_sel { 600 } else { 500 },
+                        if is_sel {
+                            theme.label_primary
+                        } else {
+                            theme.label_secondary
+                        },
+                        true,
+                        text_scratch,
+                    );
+                } else {
+                    c.draw_icon(sx, sy, s(20.0), &slot.action, false, glyph_col);
+                }
+            }
+
+            // Elevated central hub disc.
+            let hub_fill = if theme.dark {
+                Color::rgba(22, 22, 26, 0.88)
+            } else {
+                Color::rgba(255, 255, 255, 0.90)
+            };
+            let hub_rim = if theme.dark {
+                Color::rgba(255, 255, 255, 0.18)
+            } else {
+                Color::rgba(0, 0, 0, 0.10)
+            };
+            c.circle(cx, cy, inner_r, hub_fill);
+            c.circle_stroke(cx, cy, inner_r, s(1.0), hub_rim);
+
+            if let Some(idx) = *selected {
+                let slot = &slots[idx];
+                let title = truncate_chars(&slot.display_label(), 12);
+                c.draw_text(
+                    &title,
+                    (cx - inner_r + s(6.0)) as i32,
+                    (cy - s(16.0)) as i32,
+                    (inner_r * 2.0 - s(12.0)) as i32,
+                    s(20.0) as i32,
+                    s(12.5).round() as i32,
+                    600,
+                    theme.label_primary,
+                    true,
+                    text_scratch,
+                );
+                let sub = format!("{}/10", idx + 1);
+                c.draw_text(
+                    &sub,
+                    (cx - inner_r + s(6.0)) as i32,
+                    (cy + s(4.0)) as i32,
+                    (inner_r * 2.0 - s(12.0)) as i32,
+                    s(16.0) as i32,
+                    s(10.5).round().max(10.0) as i32,
+                    500,
+                    if theme.dark {
+                        theme.accent_light
+                    } else {
+                        theme.accent
+                    },
+                    true,
+                    text_scratch,
+                );
+            } else {
+                let prof = truncate_chars(profile_name, 13);
+                c.draw_text(
+                    &prof,
+                    (cx - inner_r + s(6.0)) as i32,
+                    (cy - s(14.0)) as i32,
+                    (inner_r * 2.0 - s(12.0)) as i32,
+                    s(18.0) as i32,
+                    s(11.5).round() as i32,
+                    600,
+                    theme.label_primary,
+                    true,
+                    text_scratch,
+                );
+                c.draw_text(
+                    "Cancel",
+                    (cx - inner_r + s(6.0)) as i32,
+                    (cy + s(4.0)) as i32,
+                    (inner_r * 2.0 - s(12.0)) as i32,
+                    s(16.0) as i32,
+                    s(10.5).round().max(10.0) as i32,
+                    500,
+                    theme.label_secondary,
+                    true,
+                    text_scratch,
+                );
+            }
+
+            c.present(hwnd, px, py, alpha, out_surface);
+        }
         OverlayContent::Level {
             brightness,
             value,
             muted,
+            custom_label,
         } => {
             let body_w = s(68.0);
             let body_h = s(228.0);
@@ -1612,7 +2151,9 @@ unsafe fn render_frame(
                 true,
                 text_scratch,
             );
-            let tag = if *brightness {
+            let tag = if let Some(lbl) = custom_label {
+                lbl.as_str()
+            } else if *brightness {
                 "Bright"
             } else if *muted {
                 "Muted"
@@ -1638,6 +2179,7 @@ unsafe fn render_frame(
         OverlayContent::Seek {
             direction,
             total_seconds,
+            custom_text,
         } => {
             let bump = if prefs.animations {
                 anim.seek_bump.clamp(-0.02, 0.08)
@@ -1677,7 +2219,9 @@ unsafe fn render_frame(
             let lead = 0.55 + (anim.seek_bump * 5.0).clamp(0.0, 0.45);
             c.draw_seek_arrows(arrow_x, by0 + body_h * 0.5, s(20.0), dir, 0.65, lead, theme.seek);
 
-            let text = if *total_seconds >= 0 {
+            let text = if let Some(ct) = custom_text {
+                ct.clone()
+            } else if *total_seconds >= 0 {
                 format!("+{total_seconds}s")
             } else {
                 format!("{total_seconds}s")
@@ -1819,15 +2363,134 @@ unsafe fn render_frame(
 
             c.present(hwnd, px, py, alpha, out_surface);
         }
-        OverlayContent::Toast { text, is_error } => {
-            let est_text_w = (text.chars().count() as f32 * 7.6 + 56.0).clamp(152.0, 410.0);
-            let body_w = s(est_text_w);
-            let body_h = s(46.0);
+        OverlayContent::Handwriting {
+            strokes,
+            active,
+            recognized,
+            progress,
+        } => {
+            let body_w = s(492.0);
+            let body_h = s(174.0);
             let pad = s(28.0);
             let cw = (body_w + pad * 2.0).round() as usize;
             let ch = (body_h + pad * 2.0).round() as usize;
             let px = mx + (mw - cw as i32) / 2;
-            let py = my + mh - s(36.0) as i32 - body_h as i32 - pad as i32 + slide as i32;
+            let py = my + mh - s(48.0) as i32 - body_h as i32 - pad as i32 + slide as i32;
+
+            if use_blur {
+                backdrop.capture_and_blur(px, py, cw, ch);
+            }
+            let bd = if use_blur && !backdrop.rgb.is_empty() {
+                Some(&*backdrop)
+            } else {
+                None
+            };
+
+            let mut c = Canvas::new(cw, ch);
+            let bx0 = pad;
+            let by0 = pad;
+            let bx1 = bx0 + body_w;
+            let by1 = by0 + body_h;
+            c.liquid_glass(bx0, by0, bx1, by1, s(26.0), opacity, theme, bd, scale);
+
+            // Header micro-bar
+            c.draw_text(
+                "Write words · Alt+drag to write · Esc to exit",
+                (bx0 + s(20.0)) as i32,
+                (by0 + s(12.0)) as i32,
+                (body_w - s(40.0)) as i32,
+                s(18.0) as i32,
+                s(11.0).round() as i32,
+                500,
+                theme.label_secondary,
+                false,
+                text_scratch,
+            );
+
+            // Subtle baseline dots directly on glass
+            let gx0 = bx0 + s(22.0);
+            let gy0 = by0 + s(34.0);
+            let gw = body_w - s(44.0);
+            let gh = s(92.0);
+            let base_y = gy0 + gh * 0.78;
+            let dot_col = if theme.dark {
+                Color::rgba(255, 255, 255, 0.16)
+            } else {
+                Color::rgba(0, 0, 0, 0.14)
+            };
+            let mut dx = gx0;
+            while dx < gx0 + gw {
+                c.circle(dx, base_y, s(1.1), dot_col);
+                dx += s(10.0);
+            }
+
+            let ink_col = if theme.dark {
+                theme.accent_light
+            } else {
+                theme.accent
+            };
+            let draw_stroke = |canvas: &mut Canvas, pts: &[Point]| {
+                if pts.len() < 2 {
+                    return;
+                }
+                let mut prev = pts[0];
+                for p in pts.iter().skip(1) {
+                    canvas.line(
+                        gx0 + prev.x.clamp(0.0, 1.0) * gw,
+                        gy0 + prev.y.clamp(0.0, 1.0) * gh,
+                        gx0 + p.x.clamp(0.0, 1.0) * gw,
+                        gy0 + p.y.clamp(0.0, 1.0) * gh,
+                        s(2.8),
+                        ink_col,
+                    );
+                    prev = *p;
+                }
+            };
+            for st in strokes {
+                draw_stroke(&mut c, st);
+            }
+            draw_stroke(&mut c, active);
+
+            // Commit progress hairline at bottom of writing canvas
+            let pb_y = by1 - s(38.0);
+            c.fill_rr(gx0, pb_y, gx0 + gw, pb_y + s(3.0), s(1.5), theme.track_well);
+            let pf = progress.clamp(0.0, 1.0);
+            if pf > 0.01 {
+                c.fill_rr(gx0, pb_y, gx0 + gw * pf, pb_y + s(3.0), s(1.5), ink_col);
+            }
+
+            let preview = if recognized.trim().is_empty() {
+                "Waiting for handwriting…"
+            } else {
+                recognized.trim()
+            };
+            c.draw_text(
+                preview,
+                (bx0 + s(20.0)) as i32,
+                (by1 - s(32.0)) as i32,
+                (body_w - s(40.0)) as i32,
+                s(24.0) as i32,
+                s(14.0).round() as i32,
+                if recognized.trim().is_empty() { 400 } else { 600 },
+                if recognized.trim().is_empty() {
+                    theme.label_secondary
+                } else {
+                    theme.label_primary
+                },
+                true,
+                text_scratch,
+            );
+            c.present(hwnd, px, py, alpha, out_surface);
+        }
+        OverlayContent::ProfileBadge { name } => {
+            let est_w = (name.chars().count() as f32 * 7.8 + 56.0).clamp(132.0, 290.0);
+            let body_w = s(est_w);
+            let body_h = s(38.0);
+            let pad = s(24.0);
+            let cw = (body_w + pad * 2.0).round() as usize;
+            let ch = (body_h + pad * 2.0).round() as usize;
+            let px = mx + (mw - cw as i32) / 2;
+            let py = my + s(16.0) as i32 - pad as i32 - slide as i32;
 
             if use_blur {
                 backdrop.capture_and_blur(px, py, cw, ch);
@@ -1844,59 +2507,37 @@ unsafe fn render_frame(
             let bx1 = bx0 + body_w;
             let by1 = by0 + body_h;
             c.liquid_glass(bx0, by0, bx1, by1, body_h * 0.5, opacity, theme, bd, scale);
-
-            let badge_col = if *is_error {
-                theme.danger
-            } else {
-                theme.success
-            };
-            let pop = anim.toast_pop.clamp(0.35, 1.15);
-            let icx = bx0 + s(24.0);
-            let icy = by0 + body_h * 0.5;
-            c.circle(icx, icy, s(10.5) * pop, badge_col.with_alpha(0.18));
-            if *is_error {
-                c.line(icx, icy - s(4.5) * pop, icx, icy + s(1.0) * pop, s(1.9), badge_col);
-                c.circle(icx, icy + s(4.2) * pop, s(1.2), badge_col);
-            } else {
-                // Crisp checkmark glyph
-                c.line(
-                    icx - s(4.2) * pop,
-                    icy + s(0.2) * pop,
-                    icx - s(1.2) * pop,
-                    icy + s(3.4) * pop,
-                    s(1.9),
-                    badge_col,
-                );
-                c.line(
-                    icx - s(1.2) * pop,
-                    icy + s(3.4) * pop,
-                    icx + s(4.6) * pop,
-                    icy - s(3.2) * pop,
-                    s(1.9),
-                    badge_col,
-                );
-            }
-
+            c.circle(
+                bx0 + s(20.0),
+                by0 + body_h * 0.5,
+                s(4.0),
+                if theme.dark {
+                    theme.accent_light
+                } else {
+                    theme.accent
+                },
+            );
             c.draw_text(
-                text,
-                (bx0 + s(42.0)) as i32,
+                name,
+                (bx0 + s(32.0)) as i32,
                 by0 as i32,
-                (body_w - s(56.0)) as i32,
+                (body_w - s(46.0)) as i32,
                 body_h as i32,
-                s(13.0).round() as i32,
-                500,
+                s(12.5).round() as i32,
+                600,
                 theme.label_primary,
                 false,
                 text_scratch,
             );
-
             c.present(hwnd, px, py, alpha, out_surface);
         }
+        OverlayContent::Toast { .. } => {}
     }
 }
 
 fn run_overlay_thread(pair: Arc<(Mutex<Shared>, Condvar)>) {
     let (hwnd, can_capture_backdrop) = unsafe { create_overlay_window() };
+    let (toast_hwnd, toast_can_blur) = unsafe { create_overlay_window() };
     if hwnd == 0 {
         return;
     }
@@ -1904,12 +2545,17 @@ fn run_overlay_thread(pair: Arc<(Mutex<Shared>, Condvar)>) {
     let mut out_surface = CachedSurface::new();
     let mut text_scratch = CachedSurface::new();
     let mut backdrop = BackdropCache::new();
+    let mut toast_surface = CachedSurface::new();
+    let mut toast_backdrop = BackdropCache::new();
     let mut prefs = win_theme::read_system_prefs();
     let mut last_prefs_check = Instant::now();
 
     let mut last_rendered: OverlayContent = OverlayContent::Hidden;
     let mut visible = false;
     let mut last_seq = u64::MAX;
+    let mut last_toast_seq = u64::MAX;
+    let mut toast_visible = false;
+    let mut active_toast: Option<ToastRequest> = None;
     let mut last_tick = Instant::now();
     let mut last_seek_total: Option<i32> = None;
 
@@ -1919,40 +2565,56 @@ fn run_overlay_thread(pair: Arc<(Mutex<Shared>, Condvar)>) {
     let mut seek_bump_sp = Spring::new(0.0);
     let mut bloom_sp = Spring::new(0.0);
     let mut shake_sp = Spring::new(0.0);
+    let mut toast_enter_sp = Spring::new(0.0);
     let mut toast_pop_sp = Spring::new(0.4);
+    let mut roulette_ang = -std::f32::consts::FRAC_PI_2;
+    let mut roulette_hover_sp = Spring::new(0.0);
 
     loop {
-        let req = {
+        let (req, toast_req) = {
             let mut guard = pair.0.lock().unwrap();
+            let now = Instant::now();
             if let Some(exp) = guard.req.expires_at {
-                if Instant::now() >= exp {
+                if now >= exp {
                     guard.req.content = OverlayContent::Hidden;
                     guard.req.expires_at = None;
                     guard.req.seq = guard.req.seq.wrapping_add(1);
                 }
             }
+            if guard.toast.as_ref().is_some_and(|t| now >= t.expires_at) {
+                guard.toast = None;
+            }
             let target_hidden =
                 !guard.req.enabled || matches!(guard.req.content, OverlayContent::Hidden);
-            let can_sleep = target_hidden && enter_sp.pos <= 0.005;
+            let toast_target_hidden = guard.toast.is_none();
+            let can_sleep = target_hidden
+                && enter_sp.pos <= 0.005
+                && toast_target_hidden
+                && toast_enter_sp.pos <= 0.005;
             if can_sleep {
                 if visible {
-                    unsafe {
-                        ShowWindow(hwnd, SW_HIDE);
-                    }
+                    unsafe { ShowWindow(hwnd, SW_HIDE) };
                     visible = false;
                     last_rendered = OverlayContent::Hidden;
                     last_seek_total = None;
                     backdrop.invalidate();
                 }
+                if toast_visible && toast_hwnd != 0 {
+                    unsafe { ShowWindow(toast_hwnd, SW_HIDE) };
+                    toast_visible = false;
+                    active_toast = None;
+                    toast_backdrop.invalidate();
+                }
                 guard = pair
                     .1
                     .wait_while(guard, |s| {
-                        !s.req.enabled || matches!(s.req.content, OverlayContent::Hidden)
+                        (!s.req.enabled || matches!(s.req.content, OverlayContent::Hidden))
+                            && s.toast.is_none()
                     })
                     .unwrap();
                 last_tick = Instant::now();
             }
-            guard.req.clone()
+            (guard.req.clone(), guard.toast.clone())
         };
 
         let frame_start = Instant::now();
@@ -1982,6 +2644,15 @@ fn run_overlay_thread(pair: Arc<(Mutex<Shared>, Condvar)>) {
                     OverlayContent::TopDock { selected, .. } => {
                         lens_sp = Spring::new(*selected as f32);
                     }
+                    OverlayContent::Roulette { selected, .. } => {
+                        if let Some(idx) = selected {
+                            roulette_ang = -std::f32::consts::FRAC_PI_2
+                                + *idx as f32 * (std::f32::consts::TAU / 10.0);
+                            roulette_hover_sp = Spring::new(1.0);
+                        } else {
+                            roulette_hover_sp = Spring::new(0.0);
+                        }
+                    }
                     OverlayContent::Level { value, .. } => {
                         level_sp = Spring::new(*value);
                     }
@@ -2001,13 +2672,9 @@ fn run_overlay_thread(pair: Arc<(Mutex<Shared>, Condvar)>) {
                             shake_sp.vel = 220.0;
                         }
                     }
-                    OverlayContent::Toast { .. } => {
-                        toast_pop_sp = Spring::new(0.4);
-                    }
-                    OverlayContent::Hidden => {}
+                    _ => {}
                 }
             } else {
-                // Trigger impulse animations on incremental updates
                 match &req.content {
                     OverlayContent::Seek { total_seconds, .. } => {
                         if last_seek_total != Some(*total_seconds) {
@@ -2018,8 +2685,17 @@ fn run_overlay_thread(pair: Arc<(Mutex<Shared>, Condvar)>) {
                     OverlayContent::Gesture {
                         matched, failed, ..
                     } => {
-                        let was_matched = matches!(&last_rendered, OverlayContent::Gesture { matched: Some(_), .. });
-                        let was_failed = matches!(&last_rendered, OverlayContent::Gesture { failed: true, .. });
+                        let was_matched = matches!(
+                            &last_rendered,
+                            OverlayContent::Gesture {
+                                matched: Some(_),
+                                ..
+                            }
+                        );
+                        let was_failed = matches!(
+                            &last_rendered,
+                            OverlayContent::Gesture { failed: true, .. }
+                        );
                         if matched.is_some() && !was_matched {
                             bloom_sp = Spring::new(0.0);
                             bloom_sp.vel = 4.2;
@@ -2055,6 +2731,28 @@ fn run_overlay_thread(pair: Arc<(Mutex<Shared>, Condvar)>) {
                     lens_sp = Spring::new(*selected as f32);
                 }
             }
+            OverlayContent::Roulette { selected, .. } => {
+                let hover_t = if selected.is_some() { 1.0 } else { 0.0 };
+                if prefs.animations {
+                    roulette_hover_sp.step(hover_t, 440.0, 30.0, dt);
+                    animating |= !roulette_hover_sp.settled(hover_t);
+                    if let Some(idx) = selected {
+                        let target_a = -std::f32::consts::FRAC_PI_2
+                            + *idx as f32 * (std::f32::consts::TAU / 10.0);
+                        let diff = circular_angle_diff(roulette_ang, target_a);
+                        roulette_ang += diff * (1.0 - (-22.0 * dt).exp());
+                        if diff.abs() > 0.004 {
+                            animating = true;
+                        }
+                    }
+                } else {
+                    roulette_hover_sp = Spring::new(hover_t);
+                    if let Some(idx) = selected {
+                        roulette_ang = -std::f32::consts::FRAC_PI_2
+                            + *idx as f32 * (std::f32::consts::TAU / 10.0);
+                    }
+                }
+            }
             OverlayContent::Level { value, .. } => {
                 if prefs.animations {
                     level_sp.step(*value, 340.0, 32.0, dt);
@@ -2077,21 +2775,41 @@ fn run_overlay_thread(pair: Arc<(Mutex<Shared>, Condvar)>) {
                     animating |= !bloom_sp.settled(bt) || !shake_sp.settled(0.0);
                 }
             }
-            OverlayContent::Toast { .. } => {
-                if prefs.animations {
-                    toast_pop_sp.step(1.0, 460.0, 26.0, dt);
-                    animating |= !toast_pop_sp.settled(1.0);
-                } else {
-                    toast_pop_sp = Spring::new(1.0);
-                }
-            }
-            OverlayContent::Hidden => {}
+            _ => {}
         }
 
+        // Independent Toast animation state.
+        let mut toast_seq_changed = false;
+        if let Some(tr) = &toast_req {
+            if tr.seq != last_toast_seq {
+                last_toast_seq = tr.seq;
+                toast_seq_changed = true;
+                toast_backdrop.invalidate();
+                toast_pop_sp = Spring::new(0.4);
+                active_toast = Some(tr.clone());
+            }
+            if prefs.animations {
+                toast_enter_sp.step(1.0, 420.0, 31.0, dt);
+                toast_pop_sp.step(1.0, 460.0, 26.0, dt);
+            } else {
+                toast_enter_sp.pos = (toast_enter_sp.pos + dt / 0.10).min(1.0);
+                toast_pop_sp = Spring::new(1.0);
+            }
+        } else if prefs.animations {
+            toast_enter_sp.step(0.0, 520.0, 42.0, dt);
+        } else {
+            toast_enter_sp.pos = (toast_enter_sp.pos - dt / 0.10).max(0.0);
+        }
+        let toast_animating = !toast_enter_sp.settled(if toast_req.is_some() { 1.0 } else { 0.0 })
+            || (toast_req.is_some() && !toast_pop_sp.settled(1.0));
+
+        let (mx, my, mw, mh) = crate::input::active_monitor_rect();
+        let scale = win_theme::monitor_scale(mx, my, mw, mh);
+
+        let mut did_work = false;
         if enter_sp.pos > 0.005 && !matches!(last_rendered, OverlayContent::Hidden) {
             if seq_changed || animating || !visible {
-                let (mx, my, mw, mh) = crate::input::active_monitor_rect();
-                let scale = win_theme::monitor_scale(mx, my, mw, mh);
+                did_work = true;
                 let anim = RenderAnim {
                     enter: enter_sp.pos,
                     lens_pos: lens_sp.pos,
@@ -2101,7 +2819,8 @@ fn run_overlay_thread(pair: Arc<(Mutex<Shared>, Condvar)>) {
                     seek_bump: seek_bump_sp.pos,
                     gesture_bloom: bloom_sp.pos,
                     gesture_shake: shake_sp.pos,
-                    toast_pop: toast_pop_sp.pos,
+                    roulette_angle: roulette_ang,
+                    roulette_hover: roulette_hover_sp.pos,
                 };
                 unsafe {
                     render_frame(
@@ -2109,6 +2828,7 @@ fn run_overlay_thread(pair: Arc<(Mutex<Shared>, Condvar)>) {
                         &last_rendered,
                         req.opacity,
                         prefs,
+                        req.style,
                         &anim,
                         scale,
                         can_capture_backdrop,
@@ -2130,29 +2850,79 @@ fn run_overlay_thread(pair: Arc<(Mutex<Shared>, Condvar)>) {
                         visible = true;
                     }
                 }
-            } else {
-                // Fully settled and visible: sleep until next update or auto-expiry!
-                let guard = pair.0.lock().unwrap();
-                if guard.req.seq == last_seq {
-                    if let Some(exp) = guard.req.expires_at {
-                        let wait = exp.saturating_duration_since(Instant::now());
-                        if !wait.is_zero() {
-                            let _ = pair.1.wait_timeout(guard, wait);
-                        }
-                    } else {
-                        drop(pair.1.wait(guard));
-                    }
-                    last_tick = Instant::now();
-                }
-                continue;
             }
         } else if visible {
-            unsafe {
-                ShowWindow(hwnd, SW_HIDE);
-            }
+            unsafe { ShowWindow(hwnd, SW_HIDE) };
             visible = false;
             last_rendered = OverlayContent::Hidden;
             backdrop.invalidate();
+        }
+
+        if toast_hwnd != 0 && toast_enter_sp.pos > 0.005 {
+            if let Some(tr) = &active_toast {
+                if toast_seq_changed || toast_animating || !toast_visible {
+                    did_work = true;
+                    unsafe {
+                        render_toast_frame(
+                            toast_hwnd,
+                            tr,
+                            req.opacity,
+                            prefs,
+                            req.style,
+                            toast_enter_sp.pos,
+                            toast_pop_sp.pos,
+                            scale,
+                            toast_can_blur,
+                            &mut toast_surface,
+                            &mut text_scratch,
+                            &mut toast_backdrop,
+                        );
+                        if !toast_visible {
+                            ShowWindow(toast_hwnd, SW_SHOWNOACTIVATE);
+                            SetWindowPos(
+                                toast_hwnd,
+                                HWND_TOPMOST,
+                                0,
+                                0,
+                                0,
+                                0,
+                                SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE,
+                            );
+                            toast_visible = true;
+                        }
+                    }
+                }
+            }
+        } else if toast_visible && toast_hwnd != 0 {
+            unsafe { ShowWindow(toast_hwnd, SW_HIDE) };
+            toast_visible = false;
+            active_toast = None;
+            toast_backdrop.invalidate();
+        }
+
+        if !did_work && !animating && !toast_animating {
+            let guard = pair.0.lock().unwrap();
+            if guard.req.seq == last_seq
+                && guard.toast.as_ref().map(|t| t.seq).unwrap_or(u64::MAX) == last_toast_seq
+            {
+                let mut wait_opt = guard.req.expires_at;
+                if let Some(t) = &guard.toast {
+                    wait_opt = Some(match wait_opt {
+                        Some(a) => a.min(t.expires_at),
+                        None => t.expires_at,
+                    });
+                }
+                if let Some(exp) = wait_opt {
+                    let wait = exp.saturating_duration_since(Instant::now());
+                    if !wait.is_zero() {
+                        let _ = pair.1.wait_timeout(guard, wait);
+                    }
+                } else {
+                    drop(pair.1.wait(guard));
+                }
+                last_tick = Instant::now();
+            }
+            continue;
         }
 
         let elapsed = frame_start.elapsed();
@@ -2168,6 +2938,7 @@ fn same_kind(a: &OverlayContent, b: &OverlayContent) -> bool {
         (a, b),
         (OverlayContent::Hidden, OverlayContent::Hidden)
             | (OverlayContent::TopDock { .. }, OverlayContent::TopDock { .. })
+            | (OverlayContent::Roulette { .. }, OverlayContent::Roulette { .. })
             | (
                 OverlayContent::Level {
                     brightness: true, ..
@@ -2186,6 +2957,8 @@ fn same_kind(a: &OverlayContent, b: &OverlayContent) -> bool {
             )
             | (OverlayContent::Seek { .. }, OverlayContent::Seek { .. })
             | (OverlayContent::Gesture { .. }, OverlayContent::Gesture { .. })
+            | (OverlayContent::Handwriting { .. }, OverlayContent::Handwriting { .. })
+            | (OverlayContent::ProfileBadge { .. }, OverlayContent::ProfileBadge { .. })
             | (OverlayContent::Toast { .. }, OverlayContent::Toast { .. })
     )
 }
