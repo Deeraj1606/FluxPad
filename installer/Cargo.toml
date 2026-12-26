@@ -2,6 +2,8 @@
 name = "fluxpad-setup"
 version = "1.0.0"
 edition = "2021"
+description = "Standalone per-user Windows 10 and 11 installer for FluxPad."
+license = "MIT"
 
 [profile.release]
 opt-level = "z"

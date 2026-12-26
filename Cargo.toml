@@ -2,6 +2,11 @@
 name = "fluxpad"
 version = "1.0.0"
 edition = "2021"
+description = "Free and open-source trackpad gesture control for Windows 10 and 11 with an Apple Liquid Glass floating overlay."
+license = "MIT"
+repository = "https://github.com/Deeraj1606/FluxPad"
+homepage = "https://github.com/Deeraj1606/FluxPad/releases/latest"
+keywords = ["windows", "trackpad", "touchpad", "gestures", "rust"]
 
 [dependencies]
 raw-window-handle = "0.6"
